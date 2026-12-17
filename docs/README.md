@@ -49,6 +49,7 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[adr/README.md](./adr/README.md)** | ADR workflow, status values, and decision index | Current |
 | **[adr/TEMPLATE.md](./adr/TEMPLATE.md)** | Concise template for proposed architecture decisions | Current |
 | **[adr/0001-contract-state-authoritative.md](./adr/0001-contract-state-authoritative.md)** | Contract state authority and event-derived backend projections | Accepted |
+| **[adr/0002-production-egress-controls.md](./adr/0002-production-egress-controls.md)** | Default-deny production egress controls, failure handling, and rollout compatibility | Accepted |
 
 ### Security & Audit Documents
 

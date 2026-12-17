@@ -1,0 +1,62 @@
+{
+  "name": "PrediFi Full-Stack Dev Container",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-1-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "20"
+    },
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
+      "moby": false
+    },
+    "ghcr.io/devcontainers/features/postgresql-client:1": {}
+  },
+  "remoteUser": "vscode",
+  "forwardPorts": [
+    3000,
+    3001,
+    5432,
+    6379,
+    8000
+  ],
+  "portsAttributes": {
+    "3000": {
+      "label": "PrediFi Axum Backend API",
+      "onAutoForward": "notify"
+    },
+    "3001": {
+      "label": "PrediFi Next.js Frontend",
+      "onAutoForward": "openPreview"
+    },
+    "5432": {
+      "label": "PostgreSQL",
+      "onAutoForward": "silent"
+    },
+    "6379": {
+      "label": "Redis",
+      "onAutoForward": "silent"
+    },
+    "8000": {
+      "label": "Stellar Standalone RPC / Horizon",
+      "onAutoForward": "silent"
+    }
+  },
+  "containerEnv": {
+    "NEXT_PUBLIC_STELLAR_NETWORK": "standalone",
+    "CARGO_TERM_COLOR": "always"
+  },
+  "postCreateCommand": "rustup target add wasm32v1-none wasm32-unknown-unknown && test -f .env || cp -n .env.example .env 2>/dev/null || true",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "dbaeumer.vscode-eslint",
+        "bradlc.vscode-tailwindcss"
+      ],
+      "settings": {
+        "rust-analyzer.cargo.targetDir": true,
+        "editor.formatOnSave": true
+      }
+    }
+  }
+}

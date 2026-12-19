@@ -224,6 +224,59 @@ jobs:
           REDIS_URL: redis://localhost:6379
         run: cargo test --workspace
 
+  api-contract-tools:
+    name: API Contract Tools (changelog + fuzz harness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Unit-test API contract tools
+        run: |
+          node --test \
+            tests/generate-api-changelog.test.mjs \
+            tests/fuzz-api-boundaries.test.mjs
+
+      - name: Offline fuzz self-test
+        run: node scripts/fuzz-api-boundaries.mjs --self-test > fuzz-self-test.json
+
+      - name: Generate API changelog against the base branch
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          git fetch origin "${BASE_REF}" --depth=1 || true
+          if git show "FETCH_HEAD:backend/openapi.json" > /tmp/openapi-base.json 2>/dev/null; then
+            node scripts/generate-api-changelog.mjs \
+              --from /tmp/openapi-base.json \
+              --to backend/openapi.json \
+              --out api-changelog.json
+          else
+            echo "Base spec unavailable; generating an empty self-diff."
+            node scripts/generate-api-changelog.mjs \
+              --from backend/openapi.json \
+              --to backend/openapi.json \
+              --out api-changelog.json
+          fi
+
+      - name: Upload API contract artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: api-contract-artifacts
+          path: |
+            api-changelog.json
+            fuzz-self-test.json
+          if-no-files-found: error
+          retention-days: 30
+
   docker-build:
     name: Backend Docker Image Build & Vulnerability Scan
     runs-on: ubuntu-latest

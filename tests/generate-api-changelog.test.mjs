@@ -358,6 +358,40 @@ describe('API changelog generator', () => {
     assert.equal(tightenedChange.constraint, 'pattern');
   });
 
+  it('reports a request schema reference change as breaking', () => {
+    const before = {
+      openapi: '3.1.0',
+      info: { title: 'PrediFi API', version: '1.0.0' },
+      paths: {
+        '/api/v1/things': {
+          post: {
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': { schema: { $ref: '#/components/schemas/Thing' } },
+              },
+            },
+            responses: { 200: { description: 'ok' } },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          Thing: { type: 'object', properties: { id: { type: 'string' } } },
+        },
+      },
+    };
+    const after = structuredClone(before);
+    after.paths['/api/v1/things'].post.requestBody.content['application/json'].schema = {
+      type: 'object',
+      properties: { id: { type: 'string' }, name: { type: 'string' } },
+    };
+    const changelog = diffSpecs(before, after);
+    const change = findChange(changelog.changes, (c) => c.kind === 'schema_reference_changed');
+    assert.equal(change.severity, 'breaking');
+    assert.equal(change.location, 'requestBody:application/json');
+  });
+
   it('links every change to a stable migration guide', () => {
     const changelog = diffSpecs(baseSpec(), changedSpec());
     assert.ok(changelog.changes.length > 0);

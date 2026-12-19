@@ -751,19 +751,45 @@ function diffParameters(collector, context, beforeParams, afterParams) {
       });
     }
     if (!beforeParam.$ref && !param.$ref && (beforeParam.schema || param.schema)) {
-      diffSchemaNodes(
-        collector,
-        {
-          ...context,
-          direction: 'request',
+      const beforeSchemaRef = beforeParam.schema?.$ref;
+      const afterSchemaRef = param.schema?.$ref;
+      if (beforeSchemaRef !== afterSchemaRef) {
+        collector.add({
+          path: context.path,
+          method: context.method.toUpperCase(),
           category: 'field',
+          kind: 'schema_reference_changed',
+          severity: 'breaking',
           location: `parameter:${key}`,
-          depth: 0,
-        },
-        beforeParam.schema,
-        param.schema,
-        ''
-      );
+          before: beforeSchemaRef ?? canonicalize(beforeParam.schema ?? null),
+          after: afterSchemaRef ?? canonicalize(param.schema ?? null),
+        });
+      } else if (!beforeSchemaRef && !afterSchemaRef) {
+        diffSchemaNodes(
+          collector,
+          {
+            ...context,
+            direction: 'request',
+            category: 'field',
+            location: `parameter:${key}`,
+            depth: 0,
+          },
+          beforeParam.schema,
+          param.schema,
+          ''
+        );
+      }
+    } else if (beforeParam.$ref !== param.$ref) {
+      collector.add({
+        path: context.path,
+        method: context.method.toUpperCase(),
+        category: 'field',
+        kind: 'schema_reference_changed',
+        severity: 'breaking',
+        location: `parameter:${key}`,
+        before: beforeParam.$ref ?? canonicalize(beforeParam),
+        after: param.$ref ?? canonicalize(param),
+      });
     }
   }
 }
@@ -797,7 +823,21 @@ function diffContentTypes(collector, context, beforeContent, afterContent, locat
     if (!beforeTypes.includes(type)) continue;
     const beforeSchema = beforeContent[type]?.schema;
     const afterSchema = afterContent[type]?.schema;
-    if (beforeSchema?.$ref || afterSchema?.$ref) continue;
+    const beforeRef = beforeSchema?.$ref;
+    const afterRef = afterSchema?.$ref;
+    if (beforeRef || afterRef) {
+      if (beforeRef !== afterRef) {
+        collector.add({
+          ...context,
+          kind: 'schema_reference_changed',
+          severity: 'breaking',
+          location: `${locationPrefix}:${type}`,
+          before: beforeRef ?? canonicalize(beforeSchema ?? null),
+          after: afterRef ?? canonicalize(afterSchema ?? null),
+        });
+      }
+      continue;
+    }
     diffSchemaNodes(
       collector,
       {

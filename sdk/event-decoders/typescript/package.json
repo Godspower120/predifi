@@ -1,0 +1,17 @@
+{
+  "name": "@predifi/event-decoders",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Release-pinned TypeScript decoders for PrediFi contract events",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "generate": "node ../generator/generate.mjs",
+    "test": "node --test test/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

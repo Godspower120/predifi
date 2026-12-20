@@ -35,6 +35,11 @@ import {
   type TradePreview,
   type TradePreviewInputs,
 } from "@/lib/tradePreview";
+import {
+  intentDivergences,
+  isTransactionIntentPayload,
+  type TransactionIntentPayload,
+} from "@/lib/transactionIntent";
 
 export type StellarTxStatus = "idle" | "running" | "confirmed" | "ambiguous" | "failed";
 
@@ -58,6 +63,16 @@ export interface UseStellarTransactionOptions<TParams> {
   maxAutoRetries?: number;
   /** Build the retained intent for a run. Defaults to a generated id. */
   createIntent?: (params: TParams) => TransactionIntent<TParams>;
+  /**
+   * Map the run params to the transaction-intent payload shown to the user.
+   *
+   * When a preview is set via `setPreviewInputs`, `run` re-derives the intent
+   * from the params it is about to sign and blocks signing if it diverges from
+   * the displayed intent. When omitted, the params themselves are treated as
+   * the payload (suitable when `TParams` already extends
+   * {@link TransactionIntentPayload}).
+   */
+  deriveIntent?: (params: TParams) => TransactionIntentPayload;
   /** Restore and persist this wallet's transaction state. Defaults to true. */
   persistTransaction?: boolean;
   /**
@@ -120,6 +135,7 @@ export function useStellarTransaction<TParams>(
     submit,
     maxAutoRetries = 1,
     createIntent,
+    deriveIntent,
     persistTransaction = true,
   } = options;
   const refreshAccountState = options.refreshAccountState ?? refreshAccountSequence;
@@ -542,6 +558,35 @@ export function useStellarTransaction<TParams>(
         );
       }
 
+      // Block signing when the human-readable intent shown to the user does
+      // not match the payload about to be signed. Re-derive the intent from
+      // the run params now, so a tampered or stale display can never authorize
+      // a different action than the one the user reviewed.
+      const displayedIntent = previewInputsRef.current;
+      if (displayedIntent) {
+        const payloadIntent = deriveIntent ? deriveIntent(params) : params;
+        if (isTransactionIntentPayload(payloadIntent)) {
+          const divergences = intentDivergences(displayedIntent, payloadIntent);
+          if (divergences.length > 0) {
+            const mismatch: WalletError = {
+              code: "INTENT_MISMATCH",
+              title: "Transaction intent mismatch",
+              message:
+                `The transaction details changed after you reviewed them ` +
+                `(${divergences.join(", ")}). Signing is blocked.`,
+              recoveryAction:
+                "Review the updated transaction details and confirm again.",
+            };
+            setError(mismatch);
+            return Promise.reject(
+              Object.assign(new Error(mismatch.message), {
+                walletError: mismatch,
+              }),
+            );
+          }
+        }
+      }
+
       const txIntent = (createIntent ?? defaultIntent)(params);
       // Capture the network at the start of preparation so we can detect a
       // mid-session network switch and abort stale preparation (#447).
@@ -552,6 +597,7 @@ export function useStellarTransaction<TParams>(
       address,
       status,
       createIntent,
+      deriveIntent,
       startExecution,
       mutationsDisabled,
       identityDiagnostic,

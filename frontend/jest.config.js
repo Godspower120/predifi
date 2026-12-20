@@ -11,12 +11,6 @@ const customJestConfig = {
   setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
   testEnvironment: "jest-environment-jsdom",
   moduleNameMapper: {
-    // The upstream preview source is currently absent. Prefer it when restored;
-    // otherwise fail explicitly unless a focused test mocks this boundary.
-    "^@/lib/tradePreview$": [
-      "<rootDir>/lib/tradePreview",
-      "<rootDir>/test-utils/missingTradePreview.ts",
-    ],
     "^@/(.*)$": "<rootDir>/$1",
   },
   // ── Accessibility journeys (Issue #351) ───────────────────────────────────

@@ -12,6 +12,7 @@ export type WalletErrorCode =
   | "TRANSACTION_TIMEOUT"
   | "INSUFFICIENT_BALANCE"
   | "STALE_SEQUENCE"
+  | "INTENT_MISMATCH"
   | "UNKNOWN";
 
 export interface WalletError {
@@ -81,6 +82,13 @@ const WALLET_ERRORS: Record<
       "Your Stellar account's sequence number changed before this transaction was accepted — another transaction landed first.",
     recoveryAction:
       "PrediFi refreshed your account state. Rebuild and retry the action with the current sequence number.",
+  },
+  INTENT_MISMATCH: {
+    title: "Transaction intent mismatch",
+    message:
+      "The transaction details changed after you reviewed them. Signing was blocked to protect you.",
+    recoveryAction:
+      "Review the updated transaction details and confirm again.",
   },
 };
 

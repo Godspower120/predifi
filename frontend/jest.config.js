@@ -28,6 +28,8 @@ const customJestConfig = {
   // Journey tests drive full route transitions and dialogs; give them room so
   // CI does not flake on slower runners.
   testTimeout: 20000,
+  // Playwright specs live under visual/ and are run by Playwright, not Jest.
+  testPathIgnorePatterns: ["/node_modules/", "<rootDir>/visual/"],
 
   // ── Coverage (Issue #1812) ────────────────────────────────────────────────
   //

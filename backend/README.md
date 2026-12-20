@@ -234,7 +234,36 @@ let app = Router::new()
 
 ---
 
-## `GET /api/v1/markets/:id/predictions` — cursor-paginated predictions per market
+## Redis failover validation (staging)
+
+This section documents the approved validation design for issue #506:
+verifying Redis primary replacement and network partition recovery in staging
+without reconnect storms or unintended data-authority changes.
+
+### Scope and data-authority boundaries
+
+- **Cache** (`cache:*` keys): derived, rebuildable data. Losing cache entries
+during failover is acceptable; the service must repopulate them on demand.
+- **Rate limits** (`ratelimit:*` keys): best-effort counters. A failover may
+  reset a window; the guarantee is that limits are never *bypassed* by a
+  client-side reconnect loop, and that counters converge after recovery.
+- **Sessions** (`session:*` keys): authoritative for authenticated requests.
+  Failover must not silently drop or reassign session ownership; a session
+  write that cannot be confirmed against the new primary must fail closed.
+
+### Validation procedure
+
+1. Start staging with a primary + replica Redis pair and the backend pointed
+   at the primary via the managed endpoint.
+2. Trigger a controlled primary replacement (managed failover or manual
+   promotion of the replica).
+3. Confirm the backend reconnects with bounded, jittered backoff — no
+   reconnect storm in the logs — and that `cache:*` reads repopulate.
+4. Simulate a network partition between the backend and Redis, then heal it,
+   and confirm rate-limit counters converge and session writes fail closed
+   while partitioned.
+5. Record timings and log excerpts as reproducible validation evidence in the
+   pull request; never run this against production or a live network.
 
 Returns the predictions placed in a specific prediction market (pool), ordered
 newest first, with cursor-based pagination.

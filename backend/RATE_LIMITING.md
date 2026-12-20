@@ -22,6 +22,51 @@ headers; never trust client-supplied values directly.
 The `User` tier prefers the authenticated wallet in `x-user-address` so a user
 behind a shared NAT does not consume the whole IP bucket.
 
+## Costly public query patterns
+
+Public read endpoints accept caller-controlled filters, cursors, and
+concurrency. To bound adversarial combinations without affecting ordinary
+access, the following controls apply to the `Read` and `User` tiers:
+
+- **Filter complexity** — the number of filter predicates, the number of
+  values per predicate, and the total serialized filter length are capped.
+  Requests exceeding any cap are rejected before the query reaches the
+  database.
+- **Cursor validity** — cursors are opaque, signed, and bound to the filter
+  set that produced them. A malformed cursor, a cursor from a different
+  filter set, or a cursor older than the retention window is rejected.
+- **Concurrency** — each identity may hold a bounded number of in-flight
+  costly queries. Excess concurrent requests are rejected rather than
+  queued indefinitely, so a single client cannot exhaust the connection
+  pool.
+
+Ordinary pagination and filtering within these caps is unchanged; no client
+changes are required for supported usage.
+
+Rejected patterns return a stable, client-facing error using the standard
+envelope from `src/response.rs`:
+
+```json
+{
+  "status": "error",
+  "error": {
+    "code": "INVALID_QUERY",
+    "message": "query filter exceeds the supported complexity",
+    "retryable": false
+  }
+}
+```
+
+| Condition | HTTP status | `error.code` | `retryable` |
+| --- | --- | --- | --- |
+| Filter exceeds complexity caps | `400` | `INVALID_QUERY` | `false` |
+| Malformed / mismatched / expired cursor | `400` | `INVALID_CURSOR` | `false` |
+| Too many concurrent costly queries | `429` | `RATE_LIMITED` | `true` |
+
+Concurrency rejections also set `Retry-After` (minimum 1 second). Internal
+caps, cursor signing material, and per-identity in-flight counts are **never**
+included in the rejection body.
+
 ## Per-action posting limits (comments and reports)
 
 Comments and reports are governed by `src/abuse.rs` (`AbuseController`),
@@ -137,6 +182,10 @@ and in the constants' documentation.
   wallet-rotation resistance, concurrent submission safety (100 threads),
   content-size limits, duplicate detection, escalating moderation signals,
   and retry-metadata opacity (no internal thresholds in rejections).
+- Query-abuse tests cover filter-complexity caps, cursor validation
+  (malformed, mismatched, expired), concurrency rejection, and the stable
+  client-facing error codes above, asserting that ordinary pagination and
+  filtering still succeed.
 - `src/redis_integration_tests.rs` contains an ignored test that runs 20
   concurrent requests through two Redis clients (two replicas) and asserts
   exactly five are allowed, the rest are denied, and the window resets:
@@ -146,77 +195,3 @@ and in the constants' documentation.
   ```
 
   It requires Docker, like the existing Redis TTL integration tests.
-
-
-```text
-predifi:rate_limit:<tier>:<identity>
-```
-
-`identity` is lowercased and sanitized (namespace separators, glob wildcards,
-and whitespace are removed). The counter is a fixed window:
-
-1. `INCR` runs atomically in Lua.
-2. The first increment sets `PEXPIRE` to the tier window.
-3. Concurrent requests on any replica receive the same count and reset time.
-
-The response includes:
-
-- `X-RateLimit-Limit`: the tier burst size.
-- `X-RateLimit-Remaining`: remaining requests in the window (0 when denied).
-- `X-RateLimit-Reset`: seconds until the window resets.
-- `Retry-After`: same value on a 429.
-
-A denied request returns `429 Too Many Requests` with the standard error body
-from `src/response.rs`.
-
-## Redis outage policy
-
-The shared counter is a hard dependency for write and authentication traffic.
-If Redis is unavailable:
-
-- `Light`, `Read`, `User` **fail open** and serve the request. Availability wins
-  for read-only traffic during a Redis incident.
-- `Write`, `Token`, `WebSocket` **fail closed** with `503 Service Unavailable`
-  and `Retry-After: 1`. Writes and credential operations must not bypass the
-  shared limiter.
-
-Set `PREDIFI_REDIS_REQUIRED=true` in production to fail fast at startup instead
-of serving a degraded, partially fail-closed API. The default is `false` so
-local development works without Redis.
-
-## Configuration
-
-The limits are compiled-in constants in `src/constants.rs` (the values in the
-table above). The only runtime configuration is the existing Redis connection:
-
-```dotenv
-PREDIFI_REDIS_URL=redis://localhost:6379
-PREDIFI_REDIS_REQUIRED=false
-```
-
-Changing a tier limit is a code change and must be reflected in the table above
-and in the constants' documentation.
-
-## Tests
-
-- `src/rate_limit.rs` unit tests cover the key format, identity extraction,
-  tier limits, and fail-open/fail-closed policy.
-- `src/redis_integration_tests.rs` contains an ignored test that runs 20
-  concurrent requests through two Redis clients (two replicas) and asserts
-  exactly five are allowed, the rest are denied, and the window resets:
-
-  ```bash
-  cargo test -- --ignored distributed_rate_limit_is_shared_across_replicas_and_resets
-  ```
-
-  It requires Docker, like the existing Redis TTL integration tests.
-
-## Per-client quotas for high-cost routes (#421)
-
-`client_quota.rs` provides `ClientQuota` (fixed window per client) and
-`resolve_client`. Identity precedence: (1) authenticated wallet from the JWT
-middleware (never a client header), (2) `X-Forwarded-For` only when the direct
-peer is in the trusted-proxy list (`parse_trusted_proxies`; walked right-to-left,
-first untrusted hop wins), (3) direct peer IP. Responses carry numeric
-`x-ratelimit-limit|remaining|reset` and `retry-after` on rejection; no header
-contains a wallet or IP.

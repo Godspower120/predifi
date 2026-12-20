@@ -24,7 +24,9 @@ use crate::price_cache::PriceCache;
 use crate::redis_cache::RedisCache;
 use crate::reports::{self, AppealError, ReportError, ReportStatusView, ReviewerAction};
 use crate::response::{error_codes, ApiResponse};
-use crate::validated_types::{BoundedI64, NonEmptyString, PoolSortBy, PoolStatus, StellarAddress};
+use crate::validated_types::{
+    BoundedI64, NonEmptyString, PoolSortBy, PoolStatus, QuoteAmount, StellarAddress,
+};
 
 /// Maximum age (in seconds) of a pool snapshot that a quote may be derived
 /// from. Older state is rejected as stale so clients never sign against a
@@ -35,7 +37,7 @@ pub const QUOTE_MAX_POOL_STATE_AGE_SECS: i64 = 300;
 #[derive(Debug, Deserialize)]
 pub struct QuoteQuery {
     /// Input amount in the pool's input units (must be positive).
-    pub amount: BoundedI64,
+    pub amount: QuoteAmount,
     /// Optional outcome index the input is placed on (defaults to 0).
     #[serde(default)]
     pub outcome: Option<u32>,
@@ -282,7 +284,7 @@ async fn load_quote_pool_state(
     state: &AppState,
     pool_id: i64,
 ) -> Result<Option<QuotePoolState>, sqlx::Error> {
-    if let crate::pool_cache::CacheLookup::Found(value) = state.pool_cache.get(pool_id) {
+    if let crate::pool_cache::CacheLookup::Found(value, _) = state.pool_cache.get(pool_id) {
         if let Some(pool_state) = quote_state_from_json(pool_id, &value) {
             return Ok(Some(pool_state));
         }
@@ -1132,7 +1134,7 @@ pub async fn get_pool_by_id_handler(
 
     use crate::pool_cache::CacheLookup;
     match state.pool_cache.get(pool_id) {
-        CacheLookup::Found(cached) => return ApiResponse::success(cached).into_response(),
+        CacheLookup::Found(cached, _) => return ApiResponse::success(cached).into_response(),
         CacheLookup::NotFound => {
             // Negative cache hit: a previous lookup already confirmed this
             // pool doesn't exist, so serve 404 without touching the database.

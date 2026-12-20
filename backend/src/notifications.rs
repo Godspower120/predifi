@@ -467,7 +467,7 @@ impl NotifType {
 }
 
 /// A single notification row.
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
 pub struct NotificationRow {
     pub id: i64,
     pub user_address: String,
@@ -983,6 +983,17 @@ fn default_digest_timezone() -> String {
     "UTC".to_string()
 }
 
+/// Digest defaults used when stored preferences predate the digest feature or
+/// omit the `digest` object: enabled, Monday 09:00 UTC.
+fn default_digest_preferences() -> DigestPreferences {
+    DigestPreferences {
+        enabled: true,
+        day_of_week: 0,
+        send_time_local: default_digest_time(),
+        timezone: default_digest_timezone(),
+    }
+}
+
 impl Default for DigestPreferences {
     fn default() -> Self {
         Self {
@@ -1130,10 +1141,15 @@ fn migrate_preferences(
             })
             .collect()
     };
+    let digest = object
+        .get("digest")
+        .and_then(|value| serde_json::from_value::<DigestPreferences>(value.clone()).ok())
+        .unwrap_or_else(default_digest_preferences);
     Ok(normalize_preferences(NotificationPreferences {
         schema_version: NOTIFICATION_PREFERENCES_SCHEMA_VERSION,
         channels: read_flags("channels"),
         events,
+        digest,
     }))
 }
 
@@ -1522,7 +1538,7 @@ pub struct ExportedPushSubscription {
 }
 
 /// One exported outbox intent (pending or terminal delivery record).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ExportedOutboxEntry {
     pub id: i64,
     pub event_key: String,
@@ -1877,6 +1893,106 @@ fn hash_unsubscribe_token(token: &str) -> String {
 /// The raw token is returned to the caller (embedded in the email link); only
 /// its hash is persisted, so a database leak cannot be used to unsubscribe
 /// other users.
+// ── Signed digest unsubscribe links ────────────────────────────────────────
+
+/// Errors classifying why a digest unsubscribe link failed verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestTokenError {
+    /// Signature or structure is wrong: the link was not issued by us.
+    Invalid,
+    /// The link was valid but its `exp` has passed.
+    Expired,
+}
+
+/// Claims carried inside a signed digest unsubscribe link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigestUnsubscribeClaims {
+    /// Single-use token id; recorded in the revocation store on redemption.
+    pub jti: String,
+    /// Wallet whose digest is disabled.
+    pub sub: String,
+    /// Expiry, Unix seconds.
+    pub exp: u64,
+}
+
+/// Lifetime of a digest unsubscribe link (7 days).
+pub const DIGEST_UNSUBSCRIBE_LINK_TTL_SECS: u64 = 7 * 24 * 3_600;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn digest_token_mac(secret: &str, payload: &str) -> String {
+    use ring::hmac::{sign, Key, HMAC_SHA256};
+    let key = Key::new(HMAC_SHA256, secret.as_bytes());
+    hex_encode(sign(&key, payload.as_bytes()).as_ref())
+}
+
+/// Issue a signed, single-use digest unsubscribe link payload for `address`.
+///
+/// The returned token is `<json-claims>.<hex-hmac>`; only the verifier holding
+/// `secret` can produce or check the signature, so a link cannot be forged to
+/// disable another wallet's digest.
+pub fn issue_digest_unsubscribe_token(
+    secret: &str,
+    address: &str,
+    now_unix: u64,
+) -> Result<String, String> {
+    let claims = DigestUnsubscribeClaims {
+        jti: uuid::Uuid::new_v4().to_string(),
+        sub: address.to_string(),
+        exp: now_unix.saturating_add(DIGEST_UNSUBSCRIBE_LINK_TTL_SECS),
+    };
+    let payload = serde_json::to_string(&claims).map_err(|e| e.to_string())?;
+    Ok(format!("{}.{}", payload, digest_token_mac(secret, &payload)))
+}
+
+/// Verify a signed digest unsubscribe link.
+///
+/// Returns the claims on success. Structural or signature failures are
+/// [`DigestTokenError::Invalid`]; a valid link past its expiry is
+/// [`DigestTokenError::Expired`] so the caller can answer `410 Gone`.
+pub fn verify_digest_unsubscribe_token(
+    token: &str,
+    secret: &str,
+    now_unix: u64,
+) -> Result<DigestUnsubscribeClaims, DigestTokenError> {
+    let (payload, signature) = token.rsplit_once('.').ok_or(DigestTokenError::Invalid)?;
+    if signature.len() != 64 || !signature.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DigestTokenError::Invalid);
+    }
+    let expected = digest_token_mac(secret, payload);
+    if !signature.eq_ignore_ascii_case(&expected) {
+        return Err(DigestTokenError::Invalid);
+    }
+    let claims: DigestUnsubscribeClaims =
+        serde_json::from_str(payload).map_err(|_| DigestTokenError::Invalid)?;
+    if claims.exp <= now_unix {
+        return Err(DigestTokenError::Expired);
+    }
+    Ok(claims)
+}
+
+/// Disable the weekly digest for `address` and return the updated preferences.
+///
+/// Single wallet-scoped write: the stored preferences are read, the digest flag
+/// is cleared, and the normalized result is saved through the same path the
+/// preferences API uses.
+pub async fn disable_digest_for_wallet(
+    pool: &PgPool,
+    address: &str,
+) -> Result<NotificationPreferences, String> {
+    let mut preferences =
+        get_notification_preferences(pool, address).await.map_err(|e| e.to_string())?;
+    preferences.digest.enabled = false;
+    save_notification_preferences(pool, address, preferences).map_err(|e| e.to_string())
+}
+
 pub async fn issue_unsubscribe_token(
     pool: &PgPool,
     address: &str,
@@ -2039,7 +2155,6 @@ pub async fn send_digest_if_due(
     }
     tx.commit().await?;
     Ok(delivered)
-}
 }
 
 // ── Sweep: generates notifications from current pool/prediction state ────────

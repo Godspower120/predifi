@@ -74,6 +74,20 @@ pub struct Metrics {
     /// Current number of jobs in the worker dead-letter queue (DLQ).
     pub worker_dlq_depth: Gauge,
 
+    // ── Indexer projection lag & load shedding ───────────────────────────────
+    /// Ledger sequence of the newest ledger durably projected by the indexer.
+    pub indexer_last_indexed_ledger: Gauge,
+    /// Unix close time (seconds) of the newest ledger durably projected; the
+    /// `indexer-freshness` SLI is `time() − this gauge`.
+    pub indexer_last_indexed_ledger_close_time_seconds: Gauge,
+    /// RPC-reported network head ledger minus the last projected ledger.
+    pub indexer_projection_lag_ledgers: Gauge,
+    /// 1 while the indexer is shedding nonessential enrichment.
+    pub indexer_load_shed_active: Gauge,
+    /// Counter of enrichment work skipped due to load shedding, labelled by
+    /// `kind` (`"ws_broadcast"` / `"cache_invalidate"`).
+    pub indexer_enrichment_skipped_total: CounterVec,
+
     // ── Core read budgets ────────────────────────────────────────────────────
     /// Histogram of end-to-end latency for core read endpoints, labelled by
     /// `endpoint` (a small fixed set: "pool_list", "pool_detail",
@@ -308,6 +322,38 @@ impl Metrics {
             "Current number of jobs in the worker dead-letter queue (DLQ).",
         ))?;
 
+        // ── Indexer projection lag & load shedding ───────────────────────────
+        let indexer_last_indexed_ledger = Gauge::with_opts(Opts::new(
+            "app_indexer_last_indexed_ledger",
+            "Ledger sequence of the newest ledger durably projected by the indexer.",
+        ))?;
+
+        let indexer_last_indexed_ledger_close_time_seconds = Gauge::with_opts(
+            Opts::new(
+                "app_indexer_last_indexed_ledger_close_time_seconds",
+                "Unix close time in seconds of the newest ledger durably projected \
+                 by the indexer; freshness is time() minus this gauge.",
+            ),
+        )?;
+
+        let indexer_projection_lag_ledgers = Gauge::with_opts(Opts::new(
+            "app_indexer_projection_lag_ledgers",
+            "RPC-reported network head ledger minus the last projected ledger.",
+        ))?;
+
+        let indexer_load_shed_active = Gauge::with_opts(Opts::new(
+            "app_indexer_load_shed_active",
+            "1 while the indexer sheds nonessential enrichment; projection continues.",
+        ))?;
+
+        let indexer_enrichment_skipped_total = CounterVec::new(
+            Opts::new(
+                "app_indexer_enrichment_skipped_total",
+                "Total indexer enrichment work skipped due to load shedding, labelled by kind.",
+            ),
+            &["kind"],
+        )?;
+
         // ── Core read budgets ─────────────────────────────────────────────────
         // Buckets are chosen so the documented p95 budgets (see
         // `CoreReadBudget` below) fall on a bucket boundary, making
@@ -459,6 +505,13 @@ impl Metrics {
         registry.register(Box::new(prediction_volume_stroops_total.clone()))?;
         registry.register(Box::new(worker_queue_depth.clone()))?;
         registry.register(Box::new(worker_dlq_depth.clone()))?;
+        registry.register(Box::new(indexer_last_indexed_ledger.clone()))?;
+        registry.register(Box::new(
+            indexer_last_indexed_ledger_close_time_seconds.clone(),
+        ))?;
+        registry.register(Box::new(indexer_projection_lag_ledgers.clone()))?;
+        registry.register(Box::new(indexer_load_shed_active.clone()))?;
+        registry.register(Box::new(indexer_enrichment_skipped_total.clone()))?;
         registry.register(Box::new(core_read_duration_seconds.clone()))?;
         registry.register(Box::new(core_read_db_roundtrips.clone()))?;
         registry.register(Box::new(core_read_latency_budget_exceeded_total.clone()))?;
@@ -500,6 +553,11 @@ impl Metrics {
             prediction_volume_stroops_total,
             worker_queue_depth,
             worker_dlq_depth,
+            indexer_last_indexed_ledger,
+            indexer_last_indexed_ledger_close_time_seconds,
+            indexer_projection_lag_ledgers,
+            indexer_load_shed_active,
+            indexer_enrichment_skipped_total,
             core_read_duration_seconds,
             core_read_db_roundtrips,
             core_read_latency_budget_exceeded_total,
@@ -522,6 +580,53 @@ impl Metrics {
     pub fn record_worker_queue_depth(&self, queue_depth: usize, dlq_depth: usize) {
         self.worker_queue_depth.set(queue_depth as f64);
         self.worker_dlq_depth.set(dlq_depth as f64);
+    }
+
+    /// Record indexer projection freshness for the newest durably projected
+    /// ledger (#444).
+    ///
+    /// `close_time_unix` is the RPC-provided close time of that ledger. When a
+    /// provider omits it the close-time gauge keeps its previous value instead
+    /// of being zeroed: a zero would read as maximally fresh and silently
+    /// disable the freshness SLI. If the gauge then stops being written
+    /// entirely, `SloIndicatorDataMissing` pages (see
+    /// `backend/grafana/alerts/predifi_slo_rules.yml`). The ledger-sequence
+    /// gauges are always updated so operators can still compare the
+    /// projection against the chain head.
+    ///
+    /// `network_head_ledger` is the head reported by the same poll response.
+    /// When unknown the ledger-lag gauge is likewise left untouched.
+    pub fn record_indexer_projection(
+        &self,
+        ledger: u64,
+        close_time_unix: Option<i64>,
+        network_head_ledger: Option<u64>,
+    ) {
+        self.indexer_last_indexed_ledger.set(ledger as f64);
+        if let Some(close_time) = close_time_unix {
+            self.indexer_last_indexed_ledger_close_time_seconds
+                .set(close_time as f64);
+        }
+        if let Some(head) = network_head_ledger {
+            let lag = head.saturating_sub(ledger);
+            self.indexer_projection_lag_ledgers.set(lag as f64);
+        }
+    }
+
+    /// Record whether indexer enrichment is currently shed (#445).
+    pub fn record_indexer_load_shed(&self, active: bool) {
+        self.indexer_load_shed_active
+            .set(if active { 1.0 } else { 0.0 });
+    }
+
+    /// Count one unit of enrichment work skipped by load shedding.
+    ///
+    /// `kind` is one of `crate::load_shed::ENRICHMENT_KIND_WS_BROADCAST` /
+    /// `ENRICHMENT_KIND_CACHE_INVALIDATE`.
+    pub fn record_indexer_enrichment_skipped(&self, kind: &str) {
+        self.indexer_enrichment_skipped_total
+            .with_label_values(&[kind])
+            .inc();
     }
 
     /// Record the outcome of a price-cache refresh attempt.
@@ -838,6 +943,22 @@ mod tests {
             names.contains(&"app_worker_dlq_depth"),
             "app_worker_dlq_depth must be registered"
         );
+        assert!(
+            names.contains(&"app_indexer_last_indexed_ledger"),
+            "app_indexer_last_indexed_ledger must be registered"
+        );
+        assert!(
+            names.contains(&"app_indexer_last_indexed_ledger_close_time_seconds"),
+            "app_indexer_last_indexed_ledger_close_time_seconds must be registered"
+        );
+        assert!(
+            names.contains(&"app_indexer_projection_lag_ledgers"),
+            "app_indexer_projection_lag_ledgers must be registered"
+        );
+        assert!(
+            names.contains(&"app_indexer_load_shed_active"),
+            "app_indexer_load_shed_active must be registered"
+        );
 
         // HistogramVec and CounterVec metrics only appear in gather() after
         // at least one label set has been used — seed them now.
@@ -1047,6 +1168,77 @@ mod tests {
         metrics.record_worker_queue_depth(12, 3);
         assert_eq!(metrics.worker_queue_depth.get(), 12.0);
         assert_eq!(metrics.worker_dlq_depth.get(), 3.0);
+    }
+
+    /// `record_indexer_projection` updates the ledger, close-time, and
+    /// ledger-lag gauges for a fully described projection.
+    #[test]
+    fn record_indexer_projection_updates_lag_gauges() {
+        let metrics = Metrics::new().expect("Metrics::new() must succeed");
+        metrics.record_indexer_projection(42_000, Some(1_700_000_000), Some(42_005));
+
+        assert_eq!(metrics.indexer_last_indexed_ledger.get(), 42_000.0);
+        assert_eq!(
+            metrics.indexer_last_indexed_ledger_close_time_seconds.get(),
+            1_700_000_000.0
+        );
+        assert_eq!(metrics.indexer_projection_lag_ledgers.get(), 5.0);
+    }
+
+    /// Missing-gauge behavior (#444): when the provider omits the ledger close
+    /// time the close-time gauge keeps its previous value instead of zeroing,
+    /// while ledger-sequence gauges still advance. A zeroed gauge would read
+    /// as maximally fresh and silently disable the freshness SLI.
+    #[test]
+    fn record_indexer_projection_without_close_time_keeps_previous_value() {
+        let metrics = Metrics::new().expect("Metrics::new() must succeed");
+        metrics.record_indexer_projection(100, Some(1_700_000_000), Some(120));
+
+        metrics.record_indexer_projection(110, None, None);
+        assert_eq!(
+            metrics.indexer_last_indexed_ledger_close_time_seconds.get(),
+            1_700_000_000.0,
+            "close-time gauge must not be zeroed when the input is missing"
+        );
+        assert_eq!(metrics.indexer_last_indexed_ledger.get(), 110.0);
+        assert_eq!(
+            metrics.indexer_projection_lag_ledgers.get(),
+            20.0,
+            "ledger-lag gauge must keep its last value when the head is unknown"
+        );
+    }
+
+    /// A head at or below the projected ledger must clamp to zero lag rather
+    /// than underflowing.
+    #[test]
+    fn record_indexer_projection_saturates_ledger_lag_at_zero() {
+        let metrics = Metrics::new().expect("Metrics::new() must succeed");
+        metrics.record_indexer_projection(200, Some(10), Some(199));
+        assert_eq!(metrics.indexer_projection_lag_ledgers.get(), 0.0);
+    }
+
+    /// Load-shedding helpers expose the active flag and skipped-kind labels.
+    #[test]
+    fn indexer_load_shed_metrics_record_state_and_skips() {
+        let metrics = Metrics::new().expect("Metrics::new() must succeed");
+        assert_eq!(metrics.indexer_load_shed_active.get(), 0.0);
+
+        metrics.record_indexer_load_shed(true);
+        assert_eq!(metrics.indexer_load_shed_active.get(), 1.0);
+
+        metrics.record_indexer_enrichment_skipped("ws_broadcast");
+        metrics.record_indexer_enrichment_skipped("cache_invalidate");
+
+        let text = metrics.gather_text().expect("gather_text must succeed");
+        assert!(
+            text.contains("app_indexer_enrichment_skipped_total"),
+            "skipped-enrichment counter must appear after first use"
+        );
+        assert!(text.contains("kind=\"ws_broadcast\""));
+        assert!(text.contains("kind=\"cache_invalidate\""));
+
+        metrics.record_indexer_load_shed(false);
+        assert_eq!(metrics.indexer_load_shed_active.get(), 0.0);
     }
 
     /// Every documented core read budget has a stable, non-empty label and

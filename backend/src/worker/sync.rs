@@ -16,7 +16,6 @@ use tracing::{error, info, instrument, warn};
 
 use crate::config::Config;
 use crate::rpc_resilience::{ResilientRpcClient, RpcError};
-use crate::rpc_quota::{PriorityClass, QuotaManager, RpcMethod};
 
 /// Result of a single pool sync operation.
 #[derive(Debug)]
@@ -124,36 +123,21 @@ pub fn outcome_identity(pool_id: i64, outcome_key: &str) -> OutcomeIdentity {
 
 /// Fetch `total_stake` for a pool from the Soroban contract.
 ///
-/// This calls `get_pool_outcome_stakes` on the predifi contract (simulated,
-/// so the call is idempotent and safe to retry) and sums all outcome stakes.
-/// Goes through the [`QuotaManager`] so the request is charged against the
-/// network's per-method budget, scheduled under the `Background` priority
-/// class (indexing must never starve user transaction preparation), and
-/// failed over across healthy providers with bounded retries (#105).
-///
-/// `simulateTransaction` is read-only and idempotent, so retries and provider
-/// failover can never cause a duplicate state change. When providers disagree
-/// the manager's quorum policy decides which response is authoritative; a
-/// disagreement that cannot be resolved surfaces as an error and the pool is
-/// left untouched for the next pass.
-#[instrument(skip(config, rpc, quota), name = "sync.fetch_contract_total_stake",
+/// This simulates `get_pool_outcome_stakes(pool_id)` — a read-only invocation,
+/// so retries and provider failover can never cause a duplicate state change —
+/// through the [`ResilientRpcClient`], which applies bounded retries, circuit
+/// breaking, and provider failover (#105).
+#[instrument(skip(config, rpc), name = "sync.fetch_contract_total_stake",
     fields(pool_id = pool_id))]
 async fn fetch_contract_total_stake(
     config: &Config,
     rpc: &ResilientRpcClient,
-    quota: &QuotaManager,
     pool_id: i64,
 ) -> Result<Option<i64>, RpcError> {
     let params = serde_json::json!({
         "transaction": build_get_stakes_xdr(config, pool_id)
     });
-    let result = quota
-        .execute(
-            RpcMethod::SimulateTransaction,
-            PriorityClass::Background,
-            || rpc.call("simulateTransaction", params.clone()),
-        )
-        .await?;
+    let result = rpc.call("simulateTransaction", params).await?;
     Ok(parse_total_stake_from_rpc(&result))
 }
 
@@ -167,27 +151,22 @@ fn build_get_stakes_xdr(_config: &Config, _pool_id: i64) -> String {
     // encoded through the `stellar-xdr` crate. The current empty string is
     // deliberate: `sync_pool_stakes` treats it as an unsuccessful simulation
     // and leaves the database value unchanged. Correct behaviour will encode
-    // an invocation of `get_pool_outcome_stakes` with the pool ID, submit it
-    // to Soroban RPC, and decode the returned SCVal map before updating the DB.
-    // Keep this tracked until the XDR dependency and live-RPC fixture exist.
+    // an invocation of `get_pool_outcome_stakes` with the pool ID, submit
+    // it to Soroban RPC, and decode the returned SCVal map before updating
+    // the DB. Keep this tracked until the XDR dependency and live-RPC fixture
+    // exist.
     String::new()
 }
 
 /// Parse the summed total stake from a Soroban RPC simulate response.
-fn parse_total_stake_from_rpc(body: &serde_json::Value) -> Option<i64> {
-    // `body` is the JSON-RPC `result` object. The value is expected under
-    // `results[0].xdr` as a SCVal map of (u32 outcome → i128 stake). We sum
-    // all values. This is a minimal parser for the happy path; production
-    // code should use the stellar-xdr crate for full XDR decoding.
-    let results = body.get("results")?.as_array()?;
-
-    if results.is_empty() {
-        return None;
-    }
-
-    // Placeholder: if the simulation returned a non-null result we treat it as
-    // a successful response and return 0 (real parsing requires XDR decode).
-    Some(0)
+///
+/// The authoritative decode needs the `stellar-xdr` crate (see the TODO above).
+/// Until it exists this returns `None` for every response, which makes
+/// [`run_full_sync`] treat the simulation as unresolved and leave the stored
+/// value untouched. Returning a placeholder number instead would overwrite real
+/// stakes with a fabricated value, so `None` is the only safe answer.
+fn parse_total_stake_from_rpc(_body: &serde_json::Value) -> Option<i64> {
+    None
 }
 
 /// Fix the DB `total_stake` for a pool by updating it to match on-chain state.
@@ -341,15 +320,12 @@ pub async fn run_full_sync(
     let mut error_count = 0u32;
 
     let rpc = ResilientRpcClient::from_config(config);
-    // Shared quota/failover manager: enforces per-network request budgets,
-    // priority classes and provider health/fallback ordering (#105).
-    let quota = QuotaManager::from_config(config);
 
     for row in &rows {
         let pool_id = row.pool_id;
         let db_stake = row.total_stake;
 
-        match fetch_contract_total_stake(config, &rpc, &quota, pool_id).await {
+        match fetch_contract_total_stake(config, &rpc, pool_id).await {
             Ok(Some(contract_stake)) => {
                 let needs_fix = db_stake != contract_stake;
                 if needs_fix {
@@ -376,24 +352,17 @@ pub async fn run_full_sync(
                 error_count += 1;
             }
             Err(RpcError::CircuitOpen) => {
-                // All providers are unhealthy or the quota manager exhausted
-                // its bounded retries: stop this pass instead of queueing a
-                // failure per remaining pool. The next pass retries.
+                // All providers are unhealthy or retries were exhausted: stop
+                // this pass instead of queueing a failure per remaining pool.
+                // The next pass retries.
                 warn!(pool_id, "rpc providers unavailable — aborting sync pass early");
                 error_count += 1;
                 break;
             }
-            Err(RpcError::RateLimited) => {
-                // Budget exhausted for this network. Back off the whole pass
-                // rather than hammering the provider; the next pass resumes.
-                warn!(pool_id, "rpc request budget exhausted — aborting sync pass early");
-                error_count += 1;
-                break;
-            }
             Err(e) => {
-                // Includes unresolved provider disagreement: leave the DB row
-                // untouched (contract is truth only when confirmed) and retry
-                // on the next pass.
+                // Includes timeouts and invalid provider responses: leave the
+                // DB row untouched (contract is truth only when confirmed) and
+                // retry on the next pass.
                 warn!(pool_id, error = %e, "could not fetch on-chain stake — skipping");
                 error_count += 1;
             }
@@ -451,5 +420,28 @@ mod tests {
         };
         assert!(state.conserves(1_000));
         assert!(!state.conserves(1_001));
+    }
+
+    /// Until real XDR decoding lands (#1650), the parser must refuse to
+    /// fabricate a stake value: a `None` keeps the stored row untouched
+    /// instead of overwriting it with a placeholder such as zero.
+    #[test]
+    fn placeholder_parser_never_fabricates_a_stake() {
+        let body = serde_json::json!({ "results": [{ "xdr": "AAAA" }] });
+        assert_eq!(parse_total_stake_from_rpc(&body), None);
+        assert_eq!(parse_total_stake_from_rpc(&serde_json::json!({})), None);
+    }
+
+    /// The simulated invocation payload must be a read-only `simulateTransaction`
+    /// call, never a submission, so retries can never double-apply state.
+    #[test]
+    fn sync_uses_read_only_simulation_placeholder() {
+        let vars = std::collections::HashMap::new();
+        let config = Config::from_map(&vars).expect("default config must build");
+        let xdr = build_get_stakes_xdr(&config, 7);
+        assert!(
+            xdr.is_empty(),
+            "placeholder XDR must fail the simulation, not fake it"
+        );
     }
 }

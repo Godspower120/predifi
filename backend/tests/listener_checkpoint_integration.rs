@@ -10,7 +10,7 @@ use predifi_backend::db::{
 };
 use predifi_backend::redis_cache::RedisCache;
 use predifi_backend::worker::stellar_listener::{
-    commit_event_batch_atomic, FailureInjector, StellarEvent,
+    commit_event_batch_atomic, dedupe_batch, FailureInjector, StellarEvent,
 };
 use predifi_backend::ws::EventBus;
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -168,6 +168,10 @@ async fn test_failure_injection_before_commit_rolls_back_and_restart_prevents_lo
             "category": "Tech",
             "metadata_url": "https://predifi.example/pool-1"
         })),
+        tx_hash: Some("0xDeadBeef96".into()),
+        operation_index: Some(0),
+        event_index: Some(0),
+        ledger_close_at: None,
     };
 
     let redis = RedisCache::disabled();
@@ -178,10 +182,13 @@ async fn test_failure_injection_before_commit_rolls_back_and_restart_prevents_lo
         &pool,
         &redis,
         &bus,
+        "testnet",
         &[pool_created_event.clone()],
         102,
         10,
         &FailureInjector::fail_before_commit(),
+        false,
+        None,
     )
     .await;
     assert!(
@@ -215,10 +222,13 @@ async fn test_failure_injection_before_commit_rolls_back_and_restart_prevents_lo
         &pool,
         &redis,
         &bus,
+        "testnet",
         &[pool_created_event],
         102,
         10,
         &FailureInjector::none(),
+        true,
+        None,
     )
     .await;
     assert!(retry_res.is_ok(), "retry after crash must succeed");
@@ -270,6 +280,10 @@ async fn test_failure_injection_after_commit_restart_prevents_duplicate_processi
             "category": "Crypto",
             "metadata_url": "https://predifi.example/pool-2"
         })),
+        tx_hash: Some("0xFeedFace42".into()),
+        operation_index: Some(3),
+        event_index: Some(1),
+        ledger_close_at: None,
     };
 
     let redis = RedisCache::disabled();
@@ -280,10 +294,13 @@ async fn test_failure_injection_after_commit_restart_prevents_duplicate_processi
         &pool,
         &redis,
         &bus,
+        "testnet",
         &[pool_created_event.clone()],
         202,
         10,
         &FailureInjector::fail_after_commit(),
+        true,
+        None,
     )
     .await;
     assert!(
@@ -312,4 +329,88 @@ async fn test_failure_injection_after_commit_restart_prevents_duplicate_processi
         .await
         .unwrap();
     assert_eq!(count.0, 1, "exactly one pool record must exist");
+}
+
+/// Canonical event identity (#443): duplicate deliveries reported under a
+/// different provider id, and deliveries reordered between providers, must
+/// collapse to one projection, while genuinely distinct events stay distinct.
+#[test]
+fn canonical_identity_deduplicates_reordered_and_reidentified_deliveries() {
+    fn event(ledger: u64, tx: &str, op: u32, pos: u32, provider_id: &str) -> StellarEvent {
+        StellarEvent {
+            event_type: "contract".into(),
+            ledger,
+            contract_id: Some("C_PREDIFI".into()),
+            id: provider_id.into(),
+            topics: Some(vec!["prediction_placed".into()]),
+            data: Some(serde_json::json!({
+                "pool_id": 1u64, "user": "GUSER", "amount": 5i64, "outcome": 1i32
+            })),
+            tx_hash: Some(tx.into()),
+            operation_index: Some(op),
+            event_index: Some(pos),
+            ledger_close_at: None,
+        }
+    }
+
+    let first_delivery = vec![
+        event(300, "0xTXA", 0, 0, "provider-1-event-a"),
+        event(301, "0XTXB", 2, 1, "provider-1-event-b"),
+    ];
+    // Same chain coordinates, brand-new opaque provider ids, reversed order.
+    let redelivery = vec![
+        event(301, "txb", 2, 1, "provider-2-event-z"),
+        event(300, "txa", 0, 0, "provider-2-event-y"),
+    ];
+
+    let (unique_a, dupes_a) = dedupe_batch("testnet", &first_delivery);
+    let (unique_b, dupes_b) = dedupe_batch("testnet", &redelivery);
+    assert_eq!(unique_a.len(), 2);
+    assert_eq!(dupes_a, 0);
+    assert_eq!(unique_b.len(), 2);
+    assert_eq!(dupes_b, 0);
+
+    // Hash casing and the 0x prefix must not split identities.
+    let keys_a: Vec<String> = first_delivery
+        .iter()
+        .map(|e| {
+            predifi_backend::event_identity::identity_for(
+                "testnet",
+                e.ledger,
+                e.tx_hash.as_deref(),
+                e.operation_index,
+                e.event_index,
+                Some(&e.id),
+            )
+            .expect("identity must derive")
+            .key
+        })
+        .collect();
+    let keys_b: Vec<String> = redelivery
+        .iter()
+        .map(|e| {
+            predifi_backend::event_identity::identity_for(
+                "testnet",
+                e.ledger,
+                e.tx_hash.as_deref(),
+                e.operation_index,
+                e.event_index,
+                Some(&e.id),
+            )
+            .expect("identity must derive")
+            .key
+        })
+        .collect();
+    let mut sorted_a = keys_a.clone();
+    sorted_a.sort();
+    let mut sorted_b = keys_b.clone();
+    sorted_b.sort();
+    assert_eq!(sorted_a, sorted_b, "provider id changes and ordering must not change identity");
+
+    // The two merged deliveries deduplicate to exactly the two chain events.
+    let mut merged = first_delivery.clone();
+    merged.extend(redelivery.clone());
+    let (unique_merged, dupes_merged) = dedupe_batch("testnet", &merged);
+    assert_eq!(unique_merged.len(), 2);
+    assert_eq!(dupes_merged, 2);
 }

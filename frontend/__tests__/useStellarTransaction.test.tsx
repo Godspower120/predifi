@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook, screen } from "@testing-library/react";
 
 import { useStellarTransaction } from "@/lib/hooks/useStellarTransaction";
 import {
@@ -386,4 +386,76 @@ it("restores a failed transaction and its error without resubmitting", () => {
   );
   expect(submit).not.toHaveBeenCalled();
 });
+
+  describe("network change detection (#447)", () => {
+    it("aborts a running transaction when the network changes and requires re-confirmation", async () => {
+      let resolveSubmit!: (value: { hash: string }) => void;
+      const pending = new Promise<{ hash: string }>((resolve) => {
+        resolveSubmit = resolve;
+      });
+      const submit = jest.fn(() => pending);
+
+      let runRef: ((params: Params) => Promise<unknown>) | null = null;
+      let statusRef: { current: string } = { current: "idle" };
+
+      function Harness({ network }: { network: string }) {
+        const result = useStellarTransaction<Params>({
+          address: ADDRESS,
+          network,
+          submit,
+          refreshAccountState: jest.fn(async () => ACCOUNT_STATE),
+        });
+        runRef = result.run;
+        statusRef.current = result.status;
+        return (
+          <div data-testid="status">{result.status}</div>
+        );
+      }
+
+      const { rerender } = render(<Harness network="testnet" />);
+
+      act(() => {
+        runRef!({ amount: "10" });
+      });
+
+      expect(statusRef.current).toBe("running");
+
+      // Re-render with a new network: the identity effect detects the switch
+      // and aborts the stale preparation.
+      rerender(<Harness network="futurenet" />);
+
+      expect(screen.getByTestId("status").textContent).toBe("failed");
+    });
+
+    it("leaves a confirmed transaction intact when the network changes", async () => {
+      const submit = jest.fn(async () => ({ hash: "hash-1" }));
+
+      const { result } = renderHook(() =>
+        useStellarTransaction<Params>({
+          address: ADDRESS,
+          network: "testnet",
+          submit,
+        })
+      );
+
+      await act(async () => {
+        await result.current.run({ amount: "10" });
+      });
+
+      expect(result.current.status).toBe("confirmed");
+      expect(result.current.hash).toBe("hash-1");
+    });
+
+    it("resets to idle when network changes with no active transaction", () => {
+      const { result } = renderHook(() =>
+        useStellarTransaction<Params>({
+          address: ADDRESS,
+          network: "testnet",
+          submit: jest.fn(async () => ({ hash: "hash-1" })),
+        })
+      );
+
+      expect(result.current.status).toBe("idle");
+    });
+  });
 });

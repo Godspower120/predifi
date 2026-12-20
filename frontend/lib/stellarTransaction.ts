@@ -25,6 +25,7 @@ import {
   isStaleSequenceError,
   type WalletError,
 } from "@/lib/walletErrors";
+import { verifyNetworkReadiness } from "@/lib/networkReadiness";
 
 // ── Stages & errors ────────────────────────────────────────────────────────────
 
@@ -212,6 +213,8 @@ export type SubmitFn<TParams> = (
 ) => Promise<{ hash: string }>;
 
 export interface RunTransactionOptions<TParams> {
+  /** Invalidates pending release checks when the caller's wallet changes. */
+  isCurrent?: () => boolean;
   intent: TransactionIntent<TParams>;
   submit: SubmitFn<TParams>;
   /** Source account whose sequence may go stale. */
@@ -352,6 +355,18 @@ export async function runTransactionWithSequenceRecovery<TParams>(
   let lastFailure: FailureClassification | undefined;
 
   for (let index = 0; index < maxAttempts; index++) {
+    const readiness = await verifyNetworkReadiness({ address, isCurrent: options.isCurrent });
+    if (readiness.mode === "read-only" || options.isCurrent?.() === false) {
+      return {
+        ...buildResult("failed", undefined, { requiresUserConfirmation: false }),
+        error: {
+          code: "NETWORK_MISMATCH",
+          title: "Read-only network",
+          message: readiness.reason ?? "Network release checks have not passed.",
+          recoveryAction: "Use the supported testnet or retry after the release checks pass.",
+        },
+      };
+    }
     attempts += 1;
 
     try {

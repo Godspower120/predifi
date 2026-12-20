@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useNetworkGuard } from "@/lib/hooks/useNetworkGuard";
 import { NetworkSwitchModal } from "@/components/modals/NetworkSwitchModal";
+import { NetworkReadinessBanner } from "@/components/NetworkReadinessBanner";
 
 export interface NetworkGuardContextValue {
   isMismatch: boolean;
@@ -39,6 +40,7 @@ export function NetworkGuardProvider({ children }: { children: ReactNode }) {
     expectedNetwork,
     expectedContractEnv,
     recheckNetwork,
+    readiness,
   } = useNetworkGuard();
 
   const handleSwitch = useCallback(async () => {
@@ -58,6 +60,10 @@ export function NetworkGuardProvider({ children }: { children: ReactNode }) {
 
   return (
     <NetworkGuardContext.Provider value={contextValue}>
+      <NetworkReadinessBanner
+        readiness={readiness}
+        onRecheck={() => { void recheckNetwork(); }}
+      />
       {children}
       <NetworkSwitchModal
         isOpen={isWrongNetwork}
@@ -72,4 +78,3 @@ export function NetworkGuardProvider({ children }: { children: ReactNode }) {
     </NetworkGuardContext.Provider>
   );
 }
-</｜｜DSML｜｜ parameter>

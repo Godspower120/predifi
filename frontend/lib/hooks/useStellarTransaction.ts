@@ -203,6 +203,11 @@ export function useStellarTransaction<TParams>(
   // invalidates in-flight runs and all account-scoped UI state.
   const identityKey = address ? `${network ?? "unknown"}:${address}` : null;
   const identityRef = useRef(identityKey);
+  const identityGenerationRef = useRef(0);
+  const signingIdentity = `${identityKey}:${activeSigningAddress}`;
+  const signingIdentityRef = useRef(signingIdentity);
+  if (signingIdentityRef.current !== signingIdentity) identityGenerationRef.current += 1;
+  signingIdentityRef.current = signingIdentity;
   identityRef.current = identityKey;
 
   useEffect(() => {
@@ -319,6 +324,7 @@ export function useStellarTransaction<TParams>(
 
       const executionAddress = address;
       const executionIdentity = identityKey;
+      const executionGeneration = identityGenerationRef.current;
       intentRef.current = txIntent;
       persistResult("running", txIntent);
       setStatus("running");
@@ -332,6 +338,10 @@ export function useStellarTransaction<TParams>(
         refreshAccountState,
         maxAutoRetries,
         userConfirmedRetry,
+        isCurrent: () => mountedRef.current &&
+          identityGenerationRef.current === executionGeneration &&
+          addressRef.current === executionAddress &&
+          activeSigningAddressRef.current === executionAddress,
       });
 
       // Save the final result against the wallet that started the transaction.
@@ -347,6 +357,7 @@ export function useStellarTransaction<TParams>(
       // Do not let an old wallet's result overwrite the current wallet's UI.
       if (
         !mountedRef.current ||
+        identityGenerationRef.current !== executionGeneration ||
         addressRef.current !== executionAddress ||
         identityRef.current !== executionIdentity
       ) {

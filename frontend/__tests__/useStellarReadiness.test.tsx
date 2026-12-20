@@ -6,7 +6,7 @@ jest.mock("@/lib/hooks/useNetworkGuard", () => ({
 }));
 // The upstream hook imports a preview module that is absent from the checkout.
 // Isolate this unrelated baseline gap so these tests exercise submission guards.
-jest.mock("@/lib/tradePreview", () => ({ buildTradePreview: jest.fn() }), { virtual: true });
+jest.mock("@/lib/tradePreview", () => ({ buildTradePreview: jest.fn() }));
 
 const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const originalEnv = { ...process.env };

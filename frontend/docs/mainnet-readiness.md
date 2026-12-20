@@ -106,4 +106,6 @@ timeouts, and direct submission/retry enforcement. They make no live requests.
 This is an isolated render of the actual banner component with utility-equivalent
 styles, not a full-application screenshot. The upstream application currently
 has unrelated syntax/dependency blockers; the hook test explicitly mocks its
-missing `lib/tradePreview` import to isolate readiness behavior.
+missing `lib/tradePreview` import to isolate readiness behavior. Jest prefers
+the real module if restored, otherwise resolves a test-only fallback that
+throws unless explicitly mocked. It supplies no production preview behavior.

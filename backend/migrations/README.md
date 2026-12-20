@@ -27,9 +27,9 @@ Each file is named:
 When adding a new migration, use the **next unused integer**, run
 `sqlx migrate add <description>` (or create the file by hand) inside this
 directory, and never reuse or renumber a prefix that already exists — see
-[Duplicate prefixes](#duplicate-004-and-009-prefixes-do-not-rename) below.
-The next available prefix after `021_market_proposals.sql`
-is **`022_`**.
+[Duplicate prefixes](#duplicate-004-009-and-011-prefixes-do-not-rename) below.
+The next available prefix after `027_participation_statistics.sql`
+is **`028_`**.
 
 ## Rollback-safe sequencing (required for new migrations)
 
@@ -81,7 +81,7 @@ anything else, so you normally don't need to run `sqlx migrate run` by hand —
 **except** that, as of this writing, running the full migrator against a
 truly empty/brand-new database currently fails outright with a duplicate-key
 error, because of the duplicate version prefixes described below. See
-[Duplicate prefixes](#duplicate-004-and-009-prefixes-do-not-rename) for
+[Duplicate prefixes](#duplicate-004-009-and-011-prefixes-do-not-rename) for
 details before assuming a fresh `sqlx migrate run` (or a fresh
 `predifi-seed` run, or the server's own startup migration) will succeed
 against a database that has never had any migrations applied to it.
@@ -106,21 +106,25 @@ For full deployment guidelines, rollback SQL scripts, and interrupted migration 
 | `010_tags_claims_notifications.sql` | Multi-tag support on pools, claim tracking, and a notification system. | `AccessExclusive` / `Share` | `IndexBuild` | **Yes** |
 | `011_align_market_filter_indexes.sql` | Composite and partial indexes on `pools` for predictable status, time, creator, and outcome query plans. | `Share` | `IndexBuild` | **Yes** |
 | `011_create_listener_checkpoints.sql` | Dedicated listener checkpoints table and app_state compatibility table for atomic cursor persistence. | `AccessExclusive` | `MetadataOnly` | **Yes** |
+| `011_create_notification_outbox.sql` | Transactional outbox for notification delivery, with claiming and retry indexes. | `AccessExclusive` | `MetadataOnly` | **Yes** |
 | `019_notification_inbox_preferences_push.sql` | Versioned wallet preferences, encrypted browser push subscriptions, cursor inbox index, and separated transactional outboxes. | `Share` | `DataBackfill` | **Yes** |
 | `020_governed_category_taxonomy.sql` | Stable category/alias registry and additive `pools.category_id` backfill for historic category labels. | `Share` | `MetadataOnly` / `DataBackfill` | **Yes** |
 | `021_market_proposals.sql` | Stores market proposal draft metadata used for bounded duplicate detection and distinction notes. | `Share` | `MetadataOnly` | **Yes** |
 
 The entries above document the migrations applicable to these schema areas.
 
-## Duplicate 004 and 009 prefixes (do not rename)
+## Duplicate 004, 009, and 011 prefixes (do not rename)
 
-There are two files each starting with `004_` and two starting with `009_`:
+There are two files each starting with `004_` and `009_`, and three starting
+with `011_`:
 
 - `004_creator_incentives_templates_and_indexes.sql` and
   `004_enhance_schema_precision.sql`
 - `009_add_predictions_indexes.sql` and `009_create_user_statistics.sql`
+- `011_align_market_filter_indexes.sql`, `011_create_listener_checkpoints.sql`,
+  and `011_create_notification_outbox.sql`
 
-This happened because both migrations in each pair were added independently
+This happened because the migrations in each group were added independently
 (different PRs/issues) without noticing the prefix was already taken.
 
 **These files are intentionally left as-is and must not be renamed.** sqlx
@@ -135,12 +139,12 @@ run` on every existing database — local, staging, and production alike.
 
 **Ordering risk:** sqlx resolves migrations by reading this directory
 (`std::fs::read_dir`) and then sorting the results by version number only.
-For two files that share the same version number, their relative order after
-that sort depends on the order the filesystem happened to return them in,
-which is not guaranteed by any OS to match alphabetical/lexical filename
-order — you cannot assume `004_creator_incentives_templates_and_indexes.sql`
-runs before or after `004_enhance_schema_precision.sql` (and likewise for the
-`009_` pair). Never add a migration that depends on a specific ordering
+For files that share the same version number, their relative order after that
+sort depends on the order the filesystem happened to return them in, which is
+not guaranteed by any OS to match alphabetical/lexical filename order — you
+cannot assume `004_creator_incentives_templates_and_indexes.sql` runs before or
+after `004_enhance_schema_precision.sql` (and likewise for the `009_` and
+`011_` groups). Never add a migration that depends on a specific ordering
 between two files that share a prefix.
 
 In practice this goes beyond an ordering ambiguity: `_sqlx_migrations` tracks
@@ -164,41 +168,60 @@ databases that already ran it — hence this issue being documentation-only.
 **Convention going forward:** always use the next unused integer prefix, and
 double-check this table (or `ls backend/migrations/`) before naming a new
 migration file so prefixes are never reused again. The next migration should
-be named `016_<description>.sql` (`015_market_prediction_cursor_index.sql` is
-reserved for the market prediction keyset index).
+be named `028_<description>.sql`.
 
 ## Upgrade compatibility matrix
 
-To verify that upgrades from each supported schema version work, the backend
-maintains a migration matrix that is exercised in CI (see
-`.github/workflows/contract-ci.yml` and the scheduled validation job). The
-matrix covers:
+`backend/migration-property-tests/` reproduces each supported prior-release
+schema and verifies the forward upgrade against it. Baselines live in
+`../migration-property-tests/baselines/`, one schema-only dump per release plus `manifest.json`, which lists
+the migration files each dump already represents.
 
-- **Baseline snapshots** — representative prior-version schemas are kept under
-  `backend/migrations/baselines/` (one `.sql` dump per supported release,
-  named `v<release>.sql`). Each snapshot is loaded into a fresh database to
-  reproduce the schema a deployed release would have.
-- **Production-like row volumes** — each baseline is seeded with a
-  representative dataset (pools, predictions, referrals, and the
-  pre-aggregated stats tables) sized to exercise index and constraint
-  behaviour, not just empty-table DDL.
-- **Upgrade path** — the migrator is then run against the seeded baseline and
-  the result is validated for:
-  - **Indexes** — every index declared by the migrations exists and is valid
-    (`pg_index.indisvalid`).
-  - **Constraints** — primary keys, foreign keys, unique constraints, and
-    check constraints match the expected set.
-  - **Data transformations** — representative rows survive the upgrade
-    unchanged where the migration is non-destructive, and are transformed as
-    documented where it is (e.g. the `NUMERIC(32, 7)` conversion in
-    `004_enhance_schema_precision.sql`).
-- **Record preservation** — a checksum of representative rows is captured
-  before and after the upgrade; any unexpected loss or mutation fails the
-  job.
-- **Lock/runtime budgets** — each migration is timed and its lock footprint
-  recorded. Migrations that exceed the acceptable lock or runtime budget are
-  flagged in the matrix output so they can be split or made online before the
-  next release.
+For every baseline the harness:
+
+- loads the dump into a scratch database and checks it matches the migrations
+  named in `manifest.json`, so a stale dump fails the build;
+- seeds the database with a generated dataset (`pools`, `predictions`,
+  `referrals`) covering empty tables, `BIGINT`/`NUMERIC(32, 7)` boundaries,
+  seven-decimal amounts, and mixed pool states;
+- applies every migration the baseline is missing, in lexicographic filename
+  order;
+- asserts the resulting schema is identical to a fresh apply of all migrations
+  (columns and defaults, indexes, constraints, triggers, functions, sequences);
+- asserts every index is valid (`pg_index.indisvalid`);
+- asserts the seeded rows are unchanged by comparing row-level checksums before
+  and after, with amounts compared as `NUMERIC(32, 7)`;
+- asserts the derived tables (`referrer_stats`, `user_stats`,
+  `user_pool_stats`, `user_outcomes`) agree with the source rows;
+- runs the upgrade twice and asserts both runs produce the same schema and data.
+
+The property suite runs each generated dataset against every applicable
+baseline, so a migration that only breaks on some value shapes (for example a
+zero amount or a maximum-scale decimal) fails the build.
+
+Run it with a Postgres superuser connection string:
+
+```bash
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+  cargo test --manifest-path backend/migration-property-tests/Cargo.toml
+```
+
+CI runs the same command in `.github/workflows/migration-property-tests.yml`.
+
+### Adding a release baseline
+
+1. Create a database and apply exactly the migrations that release shipped.
+2. Dump the schema:
+
+   ```bash
+   pg_dump --schema-only --no-owner --no-privileges --no-comments \
+     --no-tablespaces <database> > ../migration-property-tests/baselines/v<release>.sql
+   ```
+
+3. Add an entry to `../migration-property-tests/baselines/manifest.json` with the release name, dump
+   filename, the applied migration list, and whether amounts are already
+   `NUMERIC(32, 7)`.
+4. Run the suite; it fails if the dump and the manifest disagree.
 
 ### Deployment order across multiple migrations
 

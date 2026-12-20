@@ -202,8 +202,17 @@ export function useStellarTransaction<TParams>(
   // Identity key: account data is owned by (network, address). Any change
   // invalidates in-flight runs and all account-scoped UI state.
   const identityKey = address ? `${network ?? "unknown"}:${address}` : null;
-  const identityRef = useRef(identityKey);
-  identityRef.current = identityKey;
+  const prevIdentityRef = useRef<string | null>(null);
+  // Previous network, tracked independently of the address so a wallet switch
+  // (same network, different address) resets to idle while a network switch
+  // (same address, different network) aborts in-flight preparation (#447).
+  const prevNetworkRef = useRef<string | null>(null);
+  // Network captured at the start of each run; used to detect a mid-preparation
+  // network switch and abort stale preparation (issue #447).
+  const runNetworkRef = useRef<string | null>(null);
+  // Latest status, read inside the effect without re-subscribing to status changes.
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -216,16 +225,47 @@ export function useStellarTransaction<TParams>(
     // Detach any in-flight run so its result cannot touch the new identity.
     activeRunRef.current = null;
     intentRef.current = null;
-    setStatus("idle");
-    setHash(undefined);
-    setError(undefined);
-    setIntent(null);
-    setRequiresUserConfirmation(false);
-    setAccountState(null);
+
+    // If a transaction was running or ambiguous and the *network* changed
+    // (not just the address), abort the stale preparation and require renewed
+    // confirmation on the new network instead of silently resetting to idle (#447).
+    if (
+      address &&
+      (statusRef.current === "running" || statusRef.current === "ambiguous") &&
+      prevNetworkRef.current !== null &&
+      prevNetworkRef.current !== network
+    ) {
+      setStatus("failed");
+      setError({
+        code: "NETWORK_MISMATCH",
+        title: "Network changed",
+        message:
+          "Your wallet switched networks while this transaction was being prepared. The in-flight transaction was aborted to prevent signing on the wrong network.",
+        recoveryAction: "Confirm the transaction again on your current wallet network.",
+      });
+      setRequiresUserConfirmation(true);
+      setHash(undefined);
+      setIntent(null);
+      setAccountState(null);
+      runNetworkRef.current = null;
+    } else {
+      setStatus("idle");
+      setHash(undefined);
+      setError(undefined);
+      setIntent(null);
+      setRequiresUserConfirmation(false);
+      setAccountState(null);
+    }
+
     setPreviewInputsState(null);
     setPreview(null);
     setPreviewStale(false);
     previewSimulationRef.current += 1;
+
+    // Record the identity and network seen this render so the next effect run
+    // can detect a switch.
+    prevIdentityRef.current = identityKey;
+    prevNetworkRef.current = network;
 
     if (!persistTransaction || !address) return;
 
@@ -280,7 +320,41 @@ export function useStellarTransaction<TParams>(
     async (
       txIntent: TransactionIntent<TParams>,
       userConfirmedRetry: boolean,
+      runNetwork: string | null,
     ): Promise<TransactionRunResult<TParams>> => {
+      // Abort stale preparation if the wallet network changed between the
+      // start of this run and now — never sign or submit on a stale network (#447).
+      if (
+        runNetwork !== null &&
+        address &&
+        networkRef.current !== null &&
+        networkRef.current !== runNetwork
+      ) {
+        const refused: TransactionRunResult<TParams> = {
+          status: "failed",
+          intent: txIntent,
+          error: {
+            code: "NETWORK_MISMATCH",
+            title: "Network changed",
+            message:
+              "Your wallet switched networks while this transaction was being prepared. The transaction was aborted to prevent signing on the wrong network.",
+            recoveryAction: "Confirm the transaction again on your current wallet network.",
+          },
+          requiresUserConfirmation: true,
+          accountState: null,
+          attempts: 0,
+        };
+        if (mountedRef.current) {
+          setStatus("failed");
+          setError(refused.error);
+          setRequiresUserConfirmation(true);
+          setHash(undefined);
+          setIntent(txIntent);
+          setAccountState(null);
+        }
+        return refused;
+      }
+
       // Refuse to sign from any account other than the active signing wallet.
       const authorizationError = checkSigningAuthorization(address);
       if (authorizationError) {
@@ -348,7 +422,7 @@ export function useStellarTransaction<TParams>(
       if (
         !mountedRef.current ||
         addressRef.current !== executionAddress ||
-        identityRef.current !== executionIdentity
+        prevIdentityRef.current !== executionIdentity
       ) {
         return result;
       }
@@ -393,7 +467,12 @@ export function useStellarTransaction<TParams>(
         return activeRunRef.current;
       }
 
-      const activeRun = execute(txIntent, userConfirmedRetry).finally(() => {
+      // The network captured at run start; execute() will verify it hasn't
+      // changed before submitting, aborting stale preparation if it has (#447).
+      const runNetwork = runNetworkRef.current;
+      runNetworkRef.current = null;
+
+      const activeRun = execute(txIntent, userConfirmedRetry, runNetwork).finally(() => {
         if (activeRunRef.current === activeRun) {
           activeRunRef.current = null;
         }
@@ -462,6 +541,9 @@ export function useStellarTransaction<TParams>(
       }
 
       const txIntent = (createIntent ?? defaultIntent)(params);
+      // Capture the network at the start of preparation so we can detect a
+      // mid-session network switch and abort stale preparation (#447).
+      runNetworkRef.current = networkRef.current;
       return startExecution(txIntent, false);
     },
     [
@@ -503,6 +585,9 @@ export function useStellarTransaction<TParams>(
       return Promise.resolve(null);
     }
 
+    // Capture the network at retry start so a mid-retry network switch is
+    // detected and stale preparation is aborted (#447).
+    runNetworkRef.current = networkRef.current;
     return startExecution(txIntent, true);
   }, [
     intent,

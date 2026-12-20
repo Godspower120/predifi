@@ -1,28 +1,42 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
+# Base image is pinned by digest so patch refreshes are explicit and auditable.
+# The base-image patch refresh workflow (.github/workflows/base-image-patch-refresh.yml)
+# resolves the latest digest for this tag, rebuilds, and runs vulnerability + smoke
+# policies before promoting the refreshed image.
+ARG BASE_IMAGE=python:3.12-slim-bookworm
+ARG BASE_IMAGE_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000
+FROM ${BASE_IMAGE}@${BASE_IMAGE_DIGEST} AS base
 
-# Development-only image used by the repository-root docker-compose.yml.
-# The workspace is bind-mounted at runtime and cargo-watch rebuilds on change,
-# so nothing is copied in here. Use ./Dockerfile for production images.
+# Record the resolved base image identity in the image for traceability.
+ARG BASE_IMAGE
+ARG BASE_IMAGE_DIGEST
+LABEL org.opencontainers.image.base.name="${BASE_IMAGE}" \
+      org.opencontainers.image.base.digest="${BASE_IMAGE_DIGEST}"
 
-FROM rust:1.85-bookworm@sha256:e51d0265072d2d9d5d320f6a44dde6b9ef13653b035098febd68cce8fa7c0bc4
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    pkg-config \
-    libssl-dev \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# Apply OS security patches at build time so refreshed base images pick up
+# the latest fixes; fail the build if patching fails rather than shipping a
+# silently stale image.
+RUN set -eux; \
+    apt-get update; \
+    apt-get -y --no-install-recommends upgrade; \
+    rm -rf /var/lib/apt/lists/*
 
-RUN cargo install cargo-watch --locked --version 8.5.3
+WORKDIR /app
 
-# The compose service mounts ./backend here and ./contract alongside it, so the
-# `predifi-errors` path dependency in Cargo.toml resolves.
-WORKDIR /workspace/backend
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-ENV PREDIFI_APP_HOST=0.0.0.0 \
-    PREDIFI_APP_PORT=3000 \
-    RUST_LOG=info
+COPY backend/ ./
 
-EXPOSE 3000
+# Smoke-test policy: verify the interpreter and app import before the image is
+# considered valid. A failure here fails the build.
+RUN python -c "import sys; assert sys.version_info >= (3, 12)" \
+    && python -c "import importlib; importlib.import_module('app')"
 
-CMD ["cargo", "watch", "-w", "src", "-w", "Cargo.toml", "-x", "run --bin predifi-backend"]
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

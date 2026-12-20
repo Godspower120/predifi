@@ -4,8 +4,8 @@ import { useStellarTransaction } from "@/lib/hooks/useStellarTransaction";
 jest.mock("@/lib/hooks/useNetworkGuard", () => ({
   useNetworkGuard: () => ({ mutationsDisabled: false, diagnostic: null }),
 }));
-// The upstream hook imports a preview module that is absent from the checkout.
-// Isolate this unrelated baseline gap so these tests exercise submission guards.
+// The hook imports the trade-preview module; mock it so these tests exercise
+// submission guards in isolation from preview-building behavior.
 jest.mock("@/lib/tradePreview", () => ({ buildTradePreview: jest.fn() }));
 
 const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";

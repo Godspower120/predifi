@@ -13,6 +13,13 @@ import {
   setPersistedStellarTransaction,
 } from "@/lib/stellarTransactionStorage";
 
+// Isolate the recovery logic from the network/contract-identity guard so these
+// tests exercise submission behavior deterministically (no wallet extension or
+// deployment manifest is available in the jsdom test environment).
+jest.mock("@/lib/hooks/useNetworkGuard", () => ({
+  useNetworkGuard: () => ({ mutationsDisabled: false, diagnostic: null }),
+}));
+
 type Params = { amount: string };
 
 const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -295,7 +302,9 @@ it("keeps an in-flight transaction associated with its original wallet", async (
 
   let pending!: Promise<unknown>;
 
-  act(() => {
+  // `run` defers the actual submit behind an async network-readiness check, so
+  // flush the microtask queue before asserting the submit callback fired.
+  await act(async () => {
     pending = result.current.run({ amount: "10" });
   });
 

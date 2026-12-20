@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
+import {
+  configuredNetwork,
+  normalizeNetwork,
+  initialNetworkReadiness,
+  verifyNetworkReadiness,
+  readOnly,
+  type NetworkReadiness,
+} from "@/lib/networkReadiness";
 import { classifyWalletError } from "@/lib/walletErrors";
 import {
   verifyContractIdentity,
@@ -34,6 +42,8 @@ export interface NetworkMismatchError {
 
 
 export interface NetworkGuardState {
+  readiness: NetworkReadiness;
+  isReadOnly: boolean;
   /** True when wallet is connected on the wrong chain. */
   isWrongNetwork: boolean;
   /** Alias for isWrongNetwork — true while the wallet is on an unsupported network. */
@@ -96,6 +106,30 @@ function chainName(hexId: string): string {
 }
 
 export function useNetworkGuard(): NetworkGuardState {
+  const [readiness, setReadiness] = useState(initialNetworkReadiness);
+  const readinessGeneration = useRef(0);
+  const gatedNetwork = normalizeNetwork(configuredNetwork()) !== "TESTNET";
+  const refreshReadiness = useCallback(async () => {
+    const generation = ++readinessGeneration.current;
+    if (gatedNetwork) {
+      setReadiness(readOnly("Checking network release readiness. Transactions are disabled."));
+    }
+    const next = await verifyNetworkReadiness();
+    if (generation === readinessGeneration.current) setReadiness(next);
+  }, [gatedNetwork]);
+
+  useEffect(() => {
+    void refreshReadiness();
+    if (!gatedNetwork) return;
+    const refresh = () => { void refreshReadiness(); };
+    window.addEventListener("focus", refresh);
+    const timer = setInterval(refresh, 30_000);
+    return () => {
+      readinessGeneration.current += 1;
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [gatedNetwork, refreshReadiness]);
   const [currentChainId, setCurrentChainId] = useState<string | null>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const [switchRecoveryAction, setSwitchRecoveryAction] = useState<
@@ -115,12 +149,12 @@ export function useNetworkGuard(): NetworkGuardState {
       // A thrown verification is treated as an unavailable manifest rather
       // than silently trusting the configured contract.
       setContractIdentityDiagnostic({
-        code: "manifest-unavailable",
+        kind: "UNAVAILABLE",
         message:
           "Deployment manifest could not be loaded. Contract identity is unverified.",
-        configuredContractId: null,
+        actualContractId: null,
         expectedContractId: null,
-        configuredNetwork: null,
+        actualNetwork: null,
         expectedNetwork: null,
       });
     }
@@ -139,17 +173,20 @@ export function useNetworkGuard(): NetworkGuardState {
       setCurrentChainId(chainId);
       // Re-verify contract identity on every network change.
       void verifyIdentity();
+      void refreshReadiness();
     };
     eth.on("chainChanged", handler);
     return () => eth.removeListener("chainChanged", handler);
-  }, [verifyIdentity]);
+  }, [verifyIdentity, refreshReadiness]);
 
   const isWrongNetwork =
+    !gatedNetwork &&
     currentChainId !== null &&
     currentChainId.toLowerCase() !== REQUIRED_CHAIN_ID.toLowerCase();
 
   const isContractIdentityInvalid = contractIdentityDiagnostic !== null;
-  const isMutationDisabled = isWrongNetwork || isContractIdentityInvalid;
+  const isMutationDisabled =
+    isWrongNetwork || isContractIdentityInvalid || readiness.mode === "read-only";
 
   /** Poll the provider until it reports the expected chain or we time out.
    *  Some wallets resolve `wallet_switchEthereumChain` before `eth_chainId`
@@ -175,6 +212,8 @@ export function useNetworkGuard(): NetworkGuardState {
   }, []);
 
   const recheckNetwork = useCallback(async () => {
+    await refreshReadiness();
+    await verifyIdentity();
     const eth = window.ethereum;
     if (!eth) {
       setCurrentChainId(null);
@@ -186,7 +225,7 @@ export function useNetworkGuard(): NetworkGuardState {
     } catch {
       // Leave the last known chain in place; mismatch state is preserved.
     }
-  }, []);
+  }, [refreshReadiness, verifyIdentity]);
 
   const switchNetwork = useCallback(async () => {
     const eth = window.ethereum;
@@ -237,6 +276,15 @@ export function useNetworkGuard(): NetworkGuardState {
   }, [recheckNetwork, waitForExpectedChain]);
 
   const checkNetworkBeforeSubmit = useCallback(async (): Promise<NetworkMismatchError | null> => {
+    const readiness = await verifyNetworkReadiness();
+    if (readiness.mode === "read-only") {
+      return {
+        currentNetwork: configuredNetwork(),
+        requiredNetwork: "A verified Stellar deployment",
+        message: readiness.reason!,
+      };
+    }
+    if (readiness.mode === "mainnet-ready") return null;
     const eth = window.ethereum;
     if (!eth) {
       // No wallet installed - let the transaction submission handle this
@@ -267,10 +315,12 @@ export function useNetworkGuard(): NetworkGuardState {
   }, []);
 
   return {
+    readiness,
+    isReadOnly: readiness.mode === "read-only",
     isWrongNetwork,
     isMismatch: isWrongNetwork,
     currentChainName: currentChainId ? chainName(currentChainId) : "",
-    expectedNetwork: REQUIRED_CHAIN_NAME,
+    expectedNetwork: gatedNetwork ? `Stellar ${configuredNetwork()}` : REQUIRED_CHAIN_NAME,
     expectedContractEnv: EXPECTED_CONTRACT_ENV,
     isEconomicActionDisabled: isMutationDisabled,
     isContractIdentityInvalid,
@@ -278,7 +328,14 @@ export function useNetworkGuard(): NetworkGuardState {
     isMutationDisabled,
     // Aliases consumed by useStellarTransaction
     mutationsDisabled: isMutationDisabled,
-    diagnostic: contractIdentityDiagnostic
+    diagnostic: readiness.mode === "read-only"
+      ? {
+          code: "NETWORK_MISMATCH",
+          title: "Read-only network",
+          message: readiness.reason!,
+          recoveryAction: "Retry the release checks or use Stellar Testnet.",
+        }
+      : contractIdentityDiagnostic
       ? {
           code: "UNKNOWN" as const,
           title: "Contract identity unverified",

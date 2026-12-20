@@ -1,0 +1,50 @@
+{
+  "$comment": "Supported upgrade baselines. `migrations` lists, in application order, the files already represented by the schema dump. `numeric_amounts` records whether the baseline stores amounts as NUMERIC(32,7) (true) or BIGINT (false); datasets generated for the baseline must respect it. The property suite in backend/migration-property-tests applies every migration file not listed here, then asserts the resulting schema matches a fresh full apply.",
+  "baselines": [
+    {
+      "release": "v0.1.0",
+      "schema": "v0.1.0.sql",
+      "numeric_amounts": false,
+      "migrations": [
+        "001_create_referrals.sql",
+        "002_create_pools.sql",
+        "003_create_predictions.sql"
+      ]
+    },
+    {
+      "release": "v0.2.0",
+      "schema": "v0.2.0.sql",
+      "numeric_amounts": true,
+      "migrations": [
+        "001_create_referrals.sql",
+        "002_create_pools.sql",
+        "003_create_predictions.sql",
+        "004_creator_incentives_templates_and_indexes.sql",
+        "004_enhance_schema_precision.sql",
+        "005_add_index_pools_created_at.sql",
+        "006_optimize_user_address_indexes.sql",
+        "007_optimize_pool_id_indexes.sql",
+        "008_referrer_stats.sql"
+      ]
+    },
+    {
+      "release": "v0.3.0",
+      "schema": "v0.3.0.sql",
+      "numeric_amounts": true,
+      "migrations": [
+        "001_create_referrals.sql",
+        "002_create_pools.sql",
+        "003_create_predictions.sql",
+        "004_creator_incentives_templates_and_indexes.sql",
+        "004_enhance_schema_precision.sql",
+        "005_add_index_pools_created_at.sql",
+        "006_optimize_user_address_indexes.sql",
+        "007_optimize_pool_id_indexes.sql",
+        "008_referrer_stats.sql",
+        "009_add_predictions_indexes.sql",
+        "009_create_user_statistics.sql",
+        "010_tags_claims_notifications.sql"
+      ]
+    }
+  ]
+}

@@ -660,6 +660,7 @@ pub async fn project_event_tx(
     Ok(true)
 }
 
+
 /// Project a batch of events atomically. Safe to call repeatedly with the same
 /// or overlapping batches: already-projected events are skipped.
 #[instrument(skip(pool, events), name = "db.project_events", fields(count = events.len()))]
@@ -745,6 +746,7 @@ mod tests {
             end_time: 0,
             token: "CTOKEN".into(),
             category: "Crypto".into(),
+            category_id: String::new(),
             description: "q".into(),
         });
         assert_eq!(pool_created.event_type(), "pool_created");

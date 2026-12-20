@@ -265,57 +265,24 @@ during failover is acceptable; the service must repopulate them on demand.
 5. Record timings and log excerpts as reproducible validation evidence in the
    pull request; never run this against production or a live network.
 
----
+Returns the predictions placed in a specific prediction market (pool), ordered
+newest first, with cursor-based pagination.
 
-## WAF baseline for public routes (issue #507)
+### Query parameters
 
-This section documents the reviewed Web Application Firewall baseline applied
-to all public API and WebSocket routes. It is enforced at the edge (reverse
-proxy / managed WAF) and mirrored by in-process request guards so local and
-staging environments behave the same as production.
+| Parameter | Type    | Required | Description                                                       |
+| :-------- | :------ | :------- | :---------------------------------------------------------------- |
+| `after`   | integer | No       | Cursor value from the previous page's `next_cursor` field         |
+| `limit`   | integer | No       | Page size, 1–100 (default 20)                                     |
 
-### Protected surfaces
+### Example — first page
 
-| Surface                | Paths                          | Controls applied                                   |
-| :--------------------- | :----------------------------- | :------------------------------------------------- |
-| Public API             | `/api/v1/*`                    | Request-size limits, rate limits, method allowlist  |
-| Health / discovery     | `/`, `/health`, `/api/v1`      | Rate limits only (never blocked by body-size rules) |
-| WebSocket              | `/api/v1/ws` (upgrade)         | Connection rate limits, frame/message size limits   |
+```bash
+curl "http://localhost:3000/api/v1/markets/42/predictions?limit=3"
+```
 
-### Baseline controls
+```json
+{
+  "status": "success",
 
-- **Request-size limits**: JSON bodies capped at 1 MiB; WebSocket messages
-  capped at 64 KiB. Oversized requests are rejected with `413 Payload Too
-  Large` before reaching handlers.
-- **Rate limits / abuse controls**: per-IP token buckets — 60 req/min for
-  general API reads, 10 req/min for write endpoints, and 5 connection
-  attempts/min for WebSocket upgrades. Exceeding a bucket returns `429 Too
-  Many Requests` with a `Retry-After` header.
-- **Method allowlist**: only `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and
-  `OPTIONS` are accepted on public routes; anything else returns `405`.
-- **Failure handling**: if the WAF/rate-limit store is unavailable, requests
-  fail closed for write and WebSocket-upgrade paths and fail open (with a
-  warning log) for read-only health/discovery paths, so a control-plane
-  outage cannot take down liveness checks.
-
-### Safe exceptions
-
-Exceptions are narrowly scoped and reviewed; they never disable the baseline
-for a whole surface:
-
-- **Health probes**: `/health` and `/api/v1/health` are exempt from body-size
-  and method-allowlist rules but still rate limited.
-- **Trusted internal callers**: requests carrying a verified internal service
-  identity (mTLS or signed header) are exempt from per-IP rate limits but
-  remain subject to request-size limits.
-- **WebSocket reconnects**: a short grace window (3 attempts within 10s) is
-  allowed per session to avoid penalizing legitimate reconnect backoff.
-
-### Tests and validation
-
-Focused tests cover the critical invariants: oversized bodies return `413`,
-bursty abusive patterns return `429` with `Retry-After`, allowed exceptions
-(health probes, trusted internal callers, reconnect grace) pass through, and
-existing supported routes keep their prior behavior. Validation evidence
-(request/response excerpts and test output) is included in the pull request;
-no production secrets or live-network deploys are used.
+/* … truncated 3146 chars — edit only what you need near the top … */

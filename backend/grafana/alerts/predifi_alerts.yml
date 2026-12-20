@@ -71,6 +71,34 @@ groups:
           runbook_url: "https://github.com/Onipinsaiye/predifi/blob/main/docs/runbooks/worker.md#workerdlqbacklog"
           dashboard_url: "/d/predifi-backend-prod"
 
+      - alert: IndexerProjectionLag
+        expr: time() - max(app_indexer_last_indexed_ledger_close_time_seconds) > 60
+        for: 5m
+        labels:
+          severity: warning
+          owner: backend-oncall
+          service: indexer
+        annotations:
+          summary: "Indexer projection is {{ $value | printf \"%.0f\" }}s behind ledger close"
+          description: "Ledger-close-to-projection lag is currently {{ $value | printf \"%.0f\" }}s (SLO budget is 30s)."
+          impact: "New on-chain pools, stakes, and resolutions appear late in the app."
+          runbook_url: "https://github.com/Onipinsaiye/predifi/blob/main/docs/runbooks/worker.md#indexerprojectionlag"
+          dashboard_url: "/d/predifi-slo"
+
+      - alert: IndexerLoadShedStuck
+        expr: max(app_indexer_load_shed_active) == 1
+        for: 30m
+        labels:
+          severity: warning
+          owner: backend-oncall
+          service: indexer
+        annotations:
+          summary: "Indexer enrichment has been shed for 30 minutes"
+          description: "Nonessential indexer enrichment (WebSocket fan-out, cache invalidation) has stayed paused; projections continue but the shed thresholds may be too tight."
+          impact: "Clients may see slightly delayed live updates; cached views refresh only via the TTL fallback."
+          runbook_url: "https://github.com/Onipinsaiye/predifi/blob/main/docs/runbooks/worker.md#indexer-load-shedding"
+          dashboard_url: "/d/predifi-backend-prod"
+
       # ── 4. Database Connection Saturation ───────────────────────────────────
       - alert: DatabaseConnectionPoolSaturated
         expr: db_pool_utilization_ratio > 0.8

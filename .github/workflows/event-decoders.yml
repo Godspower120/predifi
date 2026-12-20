@@ -1,0 +1,71 @@
+name: Event Decoders CI
+
+on:
+  push:
+    branches: ["main", "develop", "contract", "frontend"]
+    paths:
+      - "sdk/event-decoders/**"
+      - ".github/workflows/event-decoders.yml"
+  pull_request:
+    branches: ["main", "develop", "contract", "frontend"]
+    paths:
+      - "sdk/event-decoders/**"
+      - ".github/workflows/event-decoders.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: event-decoders-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  typescript:
+    name: TypeScript Decoders
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ./sdk/event-decoders
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # Node 22.18+ strips TypeScript types natively, so the package needs
+          # no install step and no build output.
+          node-version: "22"
+
+      - name: Verify generated decoders are current
+        run: node generator/generate.mjs --check
+
+      - name: Run fixture tests
+        run: node --test typescript/test/*.test.ts
+
+  rust:
+    name: Rust Decoders
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ./sdk/event-decoders/rust
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run fixture tests
+        run: cargo test

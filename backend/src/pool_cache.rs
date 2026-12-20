@@ -87,7 +87,6 @@ enum CacheEntry {
         snapshot: PoolSnapshot,
 
         cached_at: Instant,
-        cached_at: Instant,
     },
     /// A confirmed "no such pool" result, valid for the cache's configured
     /// negative TTL (see [`PoolCache::negative_ttl`]).

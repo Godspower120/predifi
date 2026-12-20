@@ -35,6 +35,11 @@ import {
   type TradePreview,
   type TradePreviewInputs,
 } from "@/lib/tradePreview";
+import {
+  intentDivergences,
+  isTransactionIntentPayload,
+  type TransactionIntentPayload,
+} from "@/lib/transactionIntent";
 
 export type StellarTxStatus = "idle" | "running" | "confirmed" | "ambiguous" | "failed";
 
@@ -58,6 +63,16 @@ export interface UseStellarTransactionOptions<TParams> {
   maxAutoRetries?: number;
   /** Build the retained intent for a run. Defaults to a generated id. */
   createIntent?: (params: TParams) => TransactionIntent<TParams>;
+  /**
+   * Map the run params to the transaction-intent payload shown to the user.
+   *
+   * When a preview is set via `setPreviewInputs`, `run` re-derives the intent
+   * from the params it is about to sign and blocks signing if it diverges from
+   * the displayed intent. When omitted, the params themselves are treated as
+   * the payload (suitable when `TParams` already extends
+   * {@link TransactionIntentPayload}).
+   */
+  deriveIntent?: (params: TParams) => TransactionIntentPayload;
   /** Restore and persist this wallet's transaction state. Defaults to true. */
   persistTransaction?: boolean;
   /**
@@ -120,6 +135,7 @@ export function useStellarTransaction<TParams>(
     submit,
     maxAutoRetries = 1,
     createIntent,
+    deriveIntent,
     persistTransaction = true,
   } = options;
   const refreshAccountState = options.refreshAccountState ?? refreshAccountSequence;
@@ -203,6 +219,11 @@ export function useStellarTransaction<TParams>(
   // invalidates in-flight runs and all account-scoped UI state.
   const identityKey = address ? `${network ?? "unknown"}:${address}` : null;
   const identityRef = useRef(identityKey);
+  const identityGenerationRef = useRef(0);
+  const signingIdentity = `${identityKey}:${activeSigningAddress}`;
+  const signingIdentityRef = useRef(signingIdentity);
+  if (signingIdentityRef.current !== signingIdentity) identityGenerationRef.current += 1;
+  signingIdentityRef.current = signingIdentity;
   identityRef.current = identityKey;
 
   useEffect(() => {
@@ -216,16 +237,47 @@ export function useStellarTransaction<TParams>(
     // Detach any in-flight run so its result cannot touch the new identity.
     activeRunRef.current = null;
     intentRef.current = null;
-    setStatus("idle");
-    setHash(undefined);
-    setError(undefined);
-    setIntent(null);
-    setRequiresUserConfirmation(false);
-    setAccountState(null);
+
+    // If a transaction was running or ambiguous and the *network* changed
+    // (not just the address), abort the stale preparation and require renewed
+    // confirmation on the new network instead of silently resetting to idle (#447).
+    if (
+      address &&
+      (statusRef.current === "running" || statusRef.current === "ambiguous") &&
+      prevNetworkRef.current !== null &&
+      prevNetworkRef.current !== network
+    ) {
+      setStatus("failed");
+      setError({
+        code: "NETWORK_MISMATCH",
+        title: "Network changed",
+        message:
+          "Your wallet switched networks while this transaction was being prepared. The in-flight transaction was aborted to prevent signing on the wrong network.",
+        recoveryAction: "Confirm the transaction again on your current wallet network.",
+      });
+      setRequiresUserConfirmation(true);
+      setHash(undefined);
+      setIntent(null);
+      setAccountState(null);
+      runNetworkRef.current = null;
+    } else {
+      setStatus("idle");
+      setHash(undefined);
+      setError(undefined);
+      setIntent(null);
+      setRequiresUserConfirmation(false);
+      setAccountState(null);
+    }
+
     setPreviewInputsState(null);
     setPreview(null);
     setPreviewStale(false);
     previewSimulationRef.current += 1;
+
+    // Record the identity and network seen this render so the next effect run
+    // can detect a switch.
+    prevIdentityRef.current = identityKey;
+    prevNetworkRef.current = network;
 
     if (!persistTransaction || !address) return;
 
@@ -280,7 +332,41 @@ export function useStellarTransaction<TParams>(
     async (
       txIntent: TransactionIntent<TParams>,
       userConfirmedRetry: boolean,
+      runNetwork: string | null,
     ): Promise<TransactionRunResult<TParams>> => {
+      // Abort stale preparation if the wallet network changed between the
+      // start of this run and now — never sign or submit on a stale network (#447).
+      if (
+        runNetwork !== null &&
+        address &&
+        networkRef.current !== null &&
+        networkRef.current !== runNetwork
+      ) {
+        const refused: TransactionRunResult<TParams> = {
+          status: "failed",
+          intent: txIntent,
+          error: {
+            code: "NETWORK_MISMATCH",
+            title: "Network changed",
+            message:
+              "Your wallet switched networks while this transaction was being prepared. The transaction was aborted to prevent signing on the wrong network.",
+            recoveryAction: "Confirm the transaction again on your current wallet network.",
+          },
+          requiresUserConfirmation: true,
+          accountState: null,
+          attempts: 0,
+        };
+        if (mountedRef.current) {
+          setStatus("failed");
+          setError(refused.error);
+          setRequiresUserConfirmation(true);
+          setHash(undefined);
+          setIntent(txIntent);
+          setAccountState(null);
+        }
+        return refused;
+      }
+
       // Refuse to sign from any account other than the active signing wallet.
       const authorizationError = checkSigningAuthorization(address);
       if (authorizationError) {
@@ -319,6 +405,7 @@ export function useStellarTransaction<TParams>(
 
       const executionAddress = address;
       const executionIdentity = identityKey;
+      const executionGeneration = identityGenerationRef.current;
       intentRef.current = txIntent;
       persistResult("running", txIntent);
       setStatus("running");
@@ -332,6 +419,10 @@ export function useStellarTransaction<TParams>(
         refreshAccountState,
         maxAutoRetries,
         userConfirmedRetry,
+        isCurrent: () => mountedRef.current &&
+          identityGenerationRef.current === executionGeneration &&
+          addressRef.current === executionAddress &&
+          activeSigningAddressRef.current === executionAddress,
       });
 
       // Save the final result against the wallet that started the transaction.
@@ -347,8 +438,9 @@ export function useStellarTransaction<TParams>(
       // Do not let an old wallet's result overwrite the current wallet's UI.
       if (
         !mountedRef.current ||
+        identityGenerationRef.current !== executionGeneration ||
         addressRef.current !== executionAddress ||
-        identityRef.current !== executionIdentity
+        prevIdentityRef.current !== executionIdentity
       ) {
         return result;
       }
@@ -393,7 +485,12 @@ export function useStellarTransaction<TParams>(
         return activeRunRef.current;
       }
 
-      const activeRun = execute(txIntent, userConfirmedRetry).finally(() => {
+      // The network captured at run start; execute() will verify it hasn't
+      // changed before submitting, aborting stale preparation if it has (#447).
+      const runNetwork = runNetworkRef.current;
+      runNetworkRef.current = null;
+
+      const activeRun = execute(txIntent, userConfirmedRetry, runNetwork).finally(() => {
         if (activeRunRef.current === activeRun) {
           activeRunRef.current = null;
         }
@@ -461,13 +558,46 @@ export function useStellarTransaction<TParams>(
         );
       }
 
+      // Block signing when the human-readable intent shown to the user does
+      // not match the payload about to be signed. Re-derive the intent from
+      // the run params now, so a tampered or stale display can never authorize
+      // a different action than the one the user reviewed.
+      const displayedIntent = previewInputsRef.current;
+      if (displayedIntent) {
+        const payloadIntent = deriveIntent ? deriveIntent(params) : params;
+        if (isTransactionIntentPayload(payloadIntent)) {
+          const divergences = intentDivergences(displayedIntent, payloadIntent);
+          if (divergences.length > 0) {
+            const mismatch: WalletError = {
+              code: "INTENT_MISMATCH",
+              title: "Transaction intent mismatch",
+              message:
+                `The transaction details changed after you reviewed them ` +
+                `(${divergences.join(", ")}). Signing is blocked.`,
+              recoveryAction:
+                "Review the updated transaction details and confirm again.",
+            };
+            setError(mismatch);
+            return Promise.reject(
+              Object.assign(new Error(mismatch.message), {
+                walletError: mismatch,
+              }),
+            );
+          }
+        }
+      }
+
       const txIntent = (createIntent ?? defaultIntent)(params);
+      // Capture the network at the start of preparation so we can detect a
+      // mid-session network switch and abort stale preparation (#447).
+      runNetworkRef.current = networkRef.current;
       return startExecution(txIntent, false);
     },
     [
       address,
       status,
       createIntent,
+      deriveIntent,
       startExecution,
       mutationsDisabled,
       identityDiagnostic,
@@ -503,6 +633,9 @@ export function useStellarTransaction<TParams>(
       return Promise.resolve(null);
     }
 
+    // Capture the network at retry start so a mid-retry network switch is
+    // detected and stale preparation is aborted (#447).
+    runNetworkRef.current = networkRef.current;
     return startExecution(txIntent, true);
   }, [
     intent,

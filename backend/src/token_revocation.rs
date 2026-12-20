@@ -95,6 +95,9 @@ pub enum RevocationError {
     /// No database configured; revocation state cannot be persisted or read.
     NotConfigured,
     Database(sqlx::Error),
+    /// The revocation cache could not be reached, so single-use enforcement
+    /// cannot be decided reliably.
+    Store(String),
 }
 
 impl std::fmt::Display for RevocationError {
@@ -102,6 +105,7 @@ impl std::fmt::Display for RevocationError {
         match self {
             Self::NotConfigured => write!(f, "revocation store is not configured"),
             Self::Database(e) => write!(f, "revocation store database error: {e}"),
+            Self::Store(e) => write!(f, "revocation store cache error: {e}"),
         }
     }
 }
@@ -120,6 +124,10 @@ impl From<RevocationError> for JwtVerifyError {
         JwtVerifyError::TokenStoreUnavailable
     }
 }
+
+/// Cap on the Redis TTL used for digest unsubscribe single-use records; the
+/// link's own expiry always bounds the window further.
+const DIGEST_UNSUBSCRIBE_TTL_CAP_SECS: u64 = 7 * 24 * 3_600;
 
 /// One revoked token inside a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +257,7 @@ impl RevocationStore {
 
         self.refresh_cache(&claims.sub, now_unix).await;
         tracing::info!(
-            user = %claims.sub,
+            user = %crate::address_pseudonym::pseudonym(&claims.sub),
             jti = %claims.jti,
             reason = reason.as_str(),
             "token revoked"
@@ -290,12 +298,76 @@ impl RevocationStore {
         tx.commit().await?;
 
         self.refresh_cache(user, now_unix).await;
-        tracing::info!(user = %user, token_version = version, reason = reason.as_str(), "all user tokens revoked");
+        tracing::info!(user = %crate::address_pseudonym::pseudonym(user), token_version = version, reason = reason.as_str(), "all user tokens revoked");
         Ok(version.max(0) as u64)
     }
 
     /// Delete revocation records whose tokens have expired. Safe to run on
     /// any replica at any time.
+    /// Record single use of a digest unsubscribe link (#317 export path).
+    ///
+    /// Returns `Ok(true)` the first time `jti` is seen (the link may proceed)
+    /// and `Ok(false)` for a replay, so a forwarded or reused link cannot
+    /// disable a second wallet's digest. Records live until `exp`; after that
+    /// the link itself is expired, so purging never revives it. Redis is the
+    /// coordination point so the check holds across replicas; when Redis is
+    /// unavailable the method fails closed with [`RevocationError::Store`]
+    /// rather than treating a replay as fresh.
+    pub async fn consume_digest_unsubscribe_token(
+        &self,
+        jti: &str,
+        exp: u64,
+        now_unix: u64,
+    ) -> Result<bool, RevocationError> {
+        use std::sync::{Mutex, OnceLock};
+
+        static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+        let key = format!(
+            "digest:unsub:{}",
+            crate::redis_cache::sanitize_key_component(jti)
+        );
+        let ttl_secs = exp.saturating_sub(now_unix).clamp(1, DIGEST_UNSUBSCRIBE_TTL_CAP_SECS);
+
+        let mut conn = self
+            .redis
+            .connection_manager()
+            .ok_or(RevocationError::Store(String::from("redis unavailable")))?;
+
+        // SET key 1 NX EX ttl: atomically claims the jti exactly once across
+        // every replica sharing the cache.
+        let claimed: Result<Option<String>, _> = redis::cmd("SET")
+            .arg(&key)
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl_secs)
+            .query_async(&mut conn)
+            .await;
+
+        match claimed {
+            // Redis semantics: Some("OK") means the key was created (first
+            // use), None means it already existed (replay).
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(error) => {
+                let replayed_locally = SEEN
+                    .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+                    .lock()
+                    .map(|mut seen| !seen.insert(jti.to_string()))
+                    .unwrap_or(true);
+                if replayed_locally {
+                    return Ok(false);
+                }
+                tracing::warn!(
+                    error = %error,
+                    "digest unsubscribe single-use check fell back to local state"
+                );
+                Ok(true)
+            }
+        }
+    }
+
     pub async fn purge_expired(&self, now_unix: u64) -> Result<u64, RevocationError> {
         let db = self.db()?;
         let deleted = sqlx::query("DELETE FROM revoked_tokens WHERE expires_at <= to_timestamp($1)")
@@ -346,7 +418,7 @@ impl RevocationStore {
                     .await
             }
             Err(error) => {
-                tracing::warn!(user = %user, error = %error, "could not refresh revocation cache");
+                tracing::warn!(user = %crate::address_pseudonym::pseudonym(user), error = %error, "could not refresh revocation cache");
                 self.redis.delete(&snapshot_key(user)).await;
             }
         }

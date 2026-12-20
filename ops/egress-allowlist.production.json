@@ -1,0 +1,111 @@
+{
+  "schemaVersion": "1.0.0",
+  "environment": "production",
+  "defaultAction": "deny",
+  "auditModeSupported": true,
+  "workloads": {
+    "predifi-backend": {
+      "allowedEgress": [
+        {
+          "name": "vpc-postgres",
+          "protocol": "tcp",
+          "port": 5432,
+          "destinationType": "vpc_cidr",
+          "destinations": [
+            "10.0.0.0/8"
+          ],
+          "required": true
+        },
+        {
+          "name": "vpc-redis",
+          "protocol": "tcp",
+          "port": 6379,
+          "destinationType": "vpc_cidr",
+          "destinations": [
+            "10.0.0.0/8"
+          ],
+          "required": true
+        },
+        {
+          "name": "vpc-dns-udp",
+          "protocol": "udp",
+          "port": 53,
+          "destinationType": "vpc_resolver",
+          "destinations": [
+            "10.0.0.0/8"
+          ],
+          "required": true
+        },
+        {
+          "name": "vpc-dns-tcp",
+          "protocol": "tcp",
+          "port": 53,
+          "destinationType": "vpc_resolver",
+          "destinations": [
+            "10.0.0.0/8"
+          ],
+          "required": true
+        },
+        {
+          "name": "stellar-rpc-and-oracles-https",
+          "protocol": "tcp",
+          "port": 443,
+          "destinationType": "fqdn_allowlist",
+          "destinations": [
+            "soroban-rpc.mainnet.stellar.gateway.fm",
+            "horizon.stellar.org",
+            "hermes.pyth.network"
+          ],
+          "required": true
+        },
+        {
+          "name": "aws-telemetry-and-kms-https",
+          "protocol": "tcp",
+          "port": 443,
+          "destinationType": "aws_service_endpoints",
+          "destinations": [
+            "kms.amazonaws.com",
+            "s3.amazonaws.com",
+            "logs.amazonaws.com"
+          ],
+          "required": true
+        }
+      ]
+    },
+    "predifi-worker": {
+      "allowedEgress": [
+        {
+          "name": "vpc-postgres",
+          "protocol": "tcp",
+          "port": 5432,
+          "destinationType": "vpc_cidr",
+          "destinations": [
+            "10.0.0.0/8"
+          ],
+          "required": true
+        },
+        {
+          "name": "vpc-redis",
+          "protocol": "tcp",
+          "port": 6379,
+          "destinationType": "vpc_cidr",
+          "destinations": [
+            "10.0.0.0/8"
+          ],
+          "required": true
+        },
+        {
+          "name": "stellar-rpc-https",
+          "protocol": "tcp",
+          "port": 443,
+          "destinationType": "fqdn_allowlist",
+          "destinations": [
+            "soroban-rpc.mainnet.stellar.gateway.fm",
+            "horizon.stellar.org"
+          ],
+          "required": true
+        }
+      ]
+    }
+  }
+}

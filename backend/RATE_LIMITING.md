@@ -22,61 +22,50 @@ headers; never trust client-supplied values directly.
 The `User` tier prefers the authenticated wallet in `x-user-address` so a user
 behind a shared NAT does not consume the whole IP bucket.
 
-## WAF baseline for public routes
+## Costly public query patterns
 
-All public API and WebSocket routes sit behind a reviewed WAF baseline. The
-baseline is layered on top of the application rate limits above and is applied
-at the edge proxy before requests reach the backend.
+Public read endpoints accept caller-controlled filters, cursors, and
+concurrency. To bound adversarial combinations without affecting ordinary
+access, the following controls apply to the `Read` and `User` tiers:
 
-### Request-size limits
+- **Filter complexity** — the number of filter predicates, the number of
+  values per predicate, and the total serialized filter length are capped.
+  Requests exceeding any cap are rejected before the query reaches the
+  database.
+- **Cursor validity** — cursors are opaque, signed, and bound to the filter
+  set that produced them. A malformed cursor, a cursor from a different
+  filter set, or a cursor older than the retention window is rejected.
+- **Concurrency** — each identity may hold a bounded number of in-flight
+  costly queries. Excess concurrent requests are rejected rather than
+  queued indefinitely, so a single client cannot exhaust the connection
+  pool.
 
-| Route class | Max body | Max header block | Max URL |
+Ordinary pagination and filtering within these caps is unchanged; no client
+changes are required for supported usage.
+
+Rejected patterns return a stable, client-facing error using the standard
+envelope from `src/response.rs`:
+
+```json
+{
+  "status": "error",
+  "error": {
+    "code": "INVALID_QUERY",
+    "message": "query filter exceeds the supported complexity",
+    "retryable": false
+  }
+}
+```
+
+| Condition | HTTP status | `error.code` | `retryable` |
 | --- | --- | --- | --- |
-| Public API (`/`, `/health`, `/fees`, `/prices`, `/pools`, `/stats`, `/leaderboard`) | 64 KiB | 16 KiB | 2 KiB |
-| Authenticated API (`/auth/*`, per-wallet routes) | 256 KiB | 16 KiB | 2 KiB |
-| Write API (`/indexer/*`, pool tag updates) | 1 MiB | 16 KiB | 2 KiB |
-| WebSocket handshake (`/ws`) | 8 KiB | 16 KiB | 2 KiB |
-| WebSocket frames | 64 KiB per frame | — | — |
+| Filter exceeds complexity caps | `400` | `INVALID_QUERY` | `false` |
+| Malformed / mismatched / expired cursor | `400` | `INVALID_CURSOR` | `false` |
+| Too many concurrent costly queries | `429` | `RATE_LIMITED` | `true` |
 
-Requests exceeding a limit are rejected at the edge with `413 Payload Too
-Large` (or `431 Request Header Fields Too Large` for header overflow) before
-any backend work is performed. WebSocket frames over the per-frame limit close
-the connection with code `1009` (message too big).
-
-### Abuse and rate controls
-
-- **Edge rate limiting** mirrors the tier table above per client IP so abusive
-  traffic is shed before it reaches the backend or Redis.
-- **Connection limits** cap concurrent connections per client IP (default 50)
-  and per WebSocket connection (default 1 in-flight handshake).
-- **Slowloris protection** enforces a 10 s header-read timeout and a 30 s
-  idle timeout on keep-alive connections.
-- **Method allow-listing** rejects unexpected verbs on public routes with
-  `405 Method Not Allowed`.
-- **Malformed input** (invalid JSON, oversized query strings, control
-  characters in headers) is rejected with `400 Bad Request`.
-
-### Safe exceptions
-
-Exceptions are narrowly scoped and reviewed; they never disable the baseline
-for a whole route class.
-
-| Exception | Scope | Rationale |
-| --- | --- | --- |
-| Health checks from the load balancer | `/health` only, source CIDR of the LB | Must never be rate limited or size capped |
-| Indexer webhook payloads | `/indexer/*`, authenticated service token | Legitimate large batch payloads up to 1 MiB |
-| WebSocket resubscribe bursts | `/ws`, authenticated wallet | Allows bounded resubscribe after reconnect |
-
-Exceptions are keyed by source identity and route, expire with the deploy
-config, and are logged. Any exception that would raise a limit above the
-table values requires review and must be recorded here.
-
-### Failure handling
-
-If the WAF/edge layer is unavailable, public read routes fail open to the
-backend rate limiter; `Write`, `Token`, and `WebSocket` routes fail closed
-with `503 Service Unavailable` and `Retry-After: 1`, matching the Redis outage
-policy below.
+Concurrency rejections also set `Retry-After` (minimum 1 second). Internal
+caps, cursor signing material, and per-identity in-flight counts are **never**
+included in the rejection body.
 
 ## Per-action posting limits (comments and reports)
 
@@ -185,51 +174,6 @@ PREDIFI_REDIS_REQUIRED=false
 Changing a tier limit is a code change and must be reflected in the table above
 and in the constants' documentation.
 
-## Staging failover validation
-
-Before promoting a Redis topology change (managed failover, replica promotion,
-network partition), run the staging validation below. It exercises primary
-replacement and partition injection and confirms the cache, rate-limit, and
-session guarantees hold without reconnect storms or data-authority changes.
-
-### Invariants to verify
-
-1. **Primary replacement** — after a controlled failover (e.g. `CLUSTER FAILOVER`
-   or managed primary promotion), clients reconnect to the new primary within
-   the configured reconnect backoff and resume serving within one window.
-2. **Partition injection** — while the old primary is isolated, `Write`, `Token`,
-   and `WebSocket` tiers fail closed with `503` + `Retry-After: 1`; `Light`,
-   `Read`, and `User` tiers fail open and continue serving.
-3. **No reconnect storm** — reconnect attempts are bounded by exponential
-   backoff with jitter; replica connection counts do not spike unboundedly
-   during the outage window.
-4. **No data-authority change** — the promoted replica becomes the sole write
-   authority; the demoted primary does not accept writes after promotion, and
-   no split-brain counter divergence is observed once healed.
-5. **Session and cache continuity** — session lookups and cached reads recover
-   after promotion without serving stale authority data from the demoted node.
-
-### Reproducible validation procedure
-
-Run against a staging Redis deployment (never production):
-
-```bash
-# 1. Baseline: confirm all replicas share counters
-cargo test -- --ignored distributed_rate_limit_is_shared_across_replicas_and_resets
-
-# 2. Inject primary replacement (managed failover or CLUSTER FAILOVER on a replica)
-#    and observe client reconnect logs for bounded, jittered backoff.
-
-# 3. Inject a partition between the app and the old primary (e.g. iptables/tc)
-#    and confirm the fail-open / fail-closed matrix above via the tier endpoints.
-
-# 4. Heal the partition and confirm counters converge with no split-brain writes.
-```
-
-Record the observed reconnect counts, tier responses, and convergence time in
-the pull request as validation evidence. Do not include production secrets or
-deploy to a live network for routine validation.
-
 ## Tests
 
 - `src/rate_limit.rs` unit tests cover the key format, identity extraction,
@@ -237,8 +181,17 @@ deploy to a live network for routine validation.
 - `src/abuse.rs` unit tests cover per-wallet burst limits, network-quota
   wallet-rotation resistance, concurrent submission safety (100 threads),
   content-size limits, duplicate detection, escalating moderation signals,
-  and the rejection envelope.
-- WAF baseline tests cover oversized request bodies and headers, abusive
-  request patterns (bursts, slowloris, disallowed methods), allowed
-  exceptions (health checks, indexer webhooks, WS resubscribe), and confirm
-  existing supported behavior is unchanged for in-limit requests.
+  and retry-metadata opacity (no internal thresholds in rejections).
+- Query-abuse tests cover filter-complexity caps, cursor validation
+  (malformed, mismatched, expired), concurrency rejection, and the stable
+  client-facing error codes above, asserting that ordinary pagination and
+  filtering still succeed.
+- `src/redis_integration_tests.rs` contains an ignored test that runs 20
+  concurrent requests through two Redis clients (two replicas) and asserts
+  exactly five are allowed, the rest are denied, and the window resets:
+
+  ```bash
+  cargo test -- --ignored distributed_rate_limit_is_shared_across_replicas_and_resets
+  ```
+
+  It requires Docker, like the existing Redis TTL integration tests.

@@ -1021,8 +1021,11 @@ pub async fn get_protocol_stats(
 ///
 /// Must be called inside an open transaction. For single-event convenience
 /// use [`insert_prediction_from_event_with_pool`].
+// The user_address field uses a pseudonym so the raw wallet address is never
+// emitted into traces or logs. The pseudonym is stable within the current
+// time bucket, so spans from the same hour can be correlated.
 #[instrument(skip(tx), name = "db.insert_prediction_from_event",
-    fields(pool_id = event.pool_id, user_address = %event.user_address))]
+    fields(pool_id = event.pool_id, user_pseudonym = %crate::address_pseudonym::pseudonym(&event.user_address)))]
 pub async fn insert_prediction_from_event(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     event: &PredictionPlacedEvent,
@@ -1051,8 +1054,10 @@ pub async fn insert_prediction_from_event(
 }
 
 /// Convenience wrapper: open a transaction, insert prediction, commit.
+// user_pseudonym replaces user_address in the span to prevent raw wallet
+// addresses from appearing in traces.
 #[instrument(skip(pool), name = "db.insert_prediction_from_event_with_pool",
-    fields(pool_id = event.pool_id, user_address = %event.user_address))]
+    fields(pool_id = event.pool_id, user_pseudonym = %crate::address_pseudonym::pseudonym(&event.user_address)))]
 pub async fn insert_prediction_from_event_with_pool(
     pool: &PgPool,
     event: &PredictionPlacedEvent,
@@ -1145,6 +1150,70 @@ pub async fn get_prediction_by_outcome_id(
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
+
+// ── Portfolio export queries (#312) ─────────────────────────────────────────
+
+/// One wallet position row backing the bounded portfolio export.
+///
+/// Derived directly from the `predictions` table (the indexer projection of
+/// on-chain stakes): the export attributes every row to its indexer source so
+/// users can see where the record came from.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PortfolioPositionRow {
+    pub pool_id: i64,
+    pub outcome: i16,
+    pub amount: i64,
+    pub claimed: bool,
+}
+
+/// List a wallet's positions for the bounded portfolio export.
+///
+/// `after_pool_id` continues a truncated export deterministically: rows are
+/// ordered by `pool_id` ascending, and the caller fetches `limit + 1` rows to
+/// detect truncation without a second query. The wallet address is treated as
+/// an opaque identifier and never interpolated into SQL.
+#[instrument(skip(pool), name = "db.list_portfolio_positions",
+    fields(limit = limit))]
+pub async fn list_portfolio_positions(
+    pool: &PgPool,
+    address: &str,
+    after_pool_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<PortfolioPositionRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT pool_id,
+               outcome::smallint AS outcome,
+               amount,
+               claimed
+        FROM predictions
+        WHERE user_address = $1
+          AND ($2::bigint IS NULL OR pool_id > $2)
+        ORDER BY pool_id ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(address)
+    .bind(after_pool_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Count a wallet's positions for the bounded portfolio export.
+#[instrument(skip(pool), name = "db.count_portfolio_positions")]
+pub async fn count_portfolio_positions(
+    pool: &PgPool,
+    address: &str,
+) -> Result<i64, sqlx::Error> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM predictions WHERE user_address = $1",
+    )
+    .bind(address)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
 
 #[cfg(test)]
 mod tests {

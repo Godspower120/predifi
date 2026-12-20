@@ -1,1 +1,274 @@
-IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiJDb21taXR0ZWQtY3JlZGVudGlhbCBzY2FubmVyLgoKUmVhZHMgZ2l0IGRpZmZzIGJldHdlZW4gYSBiYXNlIGFuZCBoZWFkIGNvbW1pdCBhbmQgZmxhZ3MgYWRkZWQgbGluZXMgdGhhdAptYXRjaCBrbm93biBzZWNyZXQgc2lnbmF0dXJlcyAocHJpdmF0ZSBrZXlzLCBBUEkgdG9rZW5zLCBjbG91ZCBjcmVkZW50aWFscykuCgpEZXNpZ24gZ3VhcmFudGVlczoKKiBTZWNyZXQgdmFsdWVzIGFyZSBORVZFUiB3cml0dGVuIHRvIGxvZ3Mgb3IgdG8gdGhlIHJlcG9ydC4gT25seSB0aGUgcnVsZSBpZCwKKICBmaWxlIHBhdGgsIGxpbmUgbnVtYmVyIGFuZCBhIGZpeGVkLWxlbmd0aCBmaW5nZXJwcmludCBoYXNoIGFyZSBlbWl0dGVkLgoqIEZhbHNlIHBvc2l0aXZlcyBhcmUgc3VwcHJlc3NlZCB2aWEgYW4gYWxsb3dsaXN0IGZpbGUgdGhhdCBtYXRjaGVzIG9uIHRoZQogIGZpbmdlcnByaW50IGhhc2ggKG5vdCB0aGUgcmF3IHNlY3JldCksIHNvIHRoZSBhbGxvd2xpc3QgaXRzZWxmIG5ldmVyIGNvbnRhaW5zCiAgYSBzZWNyZXQgdmFsdWUuCiIiIgoKaW1wb3J0IGFyZ3BhcnNlCmltcG9ydCBoYXNobGliCmltcG9ydCBqc29uCmltcG9ydCByZQppbXBvcnQgc3VicHJvY2VzcwppbXBvcnQgc3lzCmltcG9ydCB0ZW1wZmlsZQpmcm9tIGRhdGFjbGFzc2VzIGltcG9ydCBkYXRhY2xhc3MKZnJvbSBwYXRo bGliIGltcG9ydCBQYXRoCmZyb20gdHlwaW5nIGltcG9ydCBJdGVyYWJsZSwgTGlzdCwgT3B0aW9uYWwsIFR1cGxlCgoKIyBTeW50aGV0aWMgY2FuYXJ5IHZhbHVlIHVzZWQgb25seSBieSAtLXNlbGYtdGVzdC4gSXQgaXMgZGVsaWJlcmF0ZWx5CiMgZm9ybWF0dGVkIGxpa2UgYSByZWFsIEFXUyBhY2Nlc3Mga2V5IGJ1dCBpcyBub3QgYSB2YWxpZCBjcmVkZW50aWFsLgpDQU5BUllfU0VDUkVUID0gIkFLSUFJT1NGSk9ETk5YRVhBTVBMRTEyIgpDQU5BUllfTElORSA9IGYnYXdzX2FjY2Vzc19rZXlfaWQgPSAie0NBTkFSWV9TRUNSRVR9IicKCgpA ZGF0YWNsYXNzCmNsYXNzIFJ1bGU6CiAgICBpZDogc3RyCiAgICBkZXNjcmlwdGlvbjogc3RyCiAgICBwYXR0ZXJuOiByZS5QYXR0ZXJuCiAgICBzZWNyZXRfZ3JvdXA6IGludCA9IDAKCgojIE9yZGVyZWQgYnkgaW1wYWN0OiBwcml2YXRlIGtleXMgYW5kIGhpZ2gtZW50cm9weSB0b2tlbnMgZmlyc3QuClJVTEVTOiBMaXN0W1J1bGVdID0gWwogICAgUnVsZSgKICAgICAgICBpZD0icHJpdmF0ZS1rZXktYmxvY2siLAogICAgICAgIGRlc2NyaXB0aW9uPSJQcml2YXRlIGtleSBibG9jayBoZWFkZXIiLAogICAgICAgIHBhdHRlcm49cmUuY29tcGlsZSgKICAgICAgICAgICAgciItLS0tLUJFR0lOICg/OlJTQXxEU0F8RUN8T1BFTlNTTHxQRyBQfEVOQ1JZUFRFRCkgUFJJVkFURSBLRVktLS0tLSIKICAgICAgICApLAogICAgKSwKICAgIFJ1bGUoCiAgICAgICAgaWQ9ImF3cy1hY2Nlc3Mta2V5LWlkIiwKICAgICAgICBkZXNjcmlwdGlvbj0iQVdTIGFjY2VzcyBrZXkgaWQiLAogICAgICAgIHBhdHRlcm49cmUuY29tcGlsZShyIlxiKEFLSUFbMC05QS1aXXsxNn1cYikiKSwKICAgICAgICBzZWNyZXRfZ3JvdXA9MSwKICAgICksCiAgICBSdWxlKAogICAgICAgIGlkPSJhd3Mtc2VjcmV0LWFjY2Vzcy1rZXkiLAogICAgICAgIGRlc2NyaXB0aW9uPSJBV1Mgc2VjcmV0IGFjY2VzcyBrZXkiLAogICAgICAgIHBhdHRlcm49cmUuY29tcGlsZSgKICAgICAgICAgICAgciJhd3Nfc2VjcmV0X2FjY2Vzc19rZXlccyo9XHMqW1wiJ10oW0EtWmEtejAtOS9cK117NDB9KVtcIiddIgogICAgICAgICksCiAgICAgICAgc2VjcmV0X2dyb3VwPTEsCiAgICApLAogICAgUnVsZSgKICAgICAgICBpZD0iZ2l0aHViLXRva2VuIiwKICAgICAgICBkZXNjcmlwdGlvbj0iR2l0SHViIHBlcnNvbmFsIGFjY2VzcyB0b2tlbiIsCiAgICAgICAgcGF0dGVybj1yZS5jb21waWxlKHIiXGIoZ2hwX1thLXpBLVowLTldezM2fXxnaG9fW2EtekEtWjAtOV17MzZ9fGdodV9bYS16QS1aMC05XXszNn18Z2hzX1thLXpBLVowLTldezM2fSlcYiIpLAogICAgICAgIHNlY3JldF9ncm91cD0xLAogICAgKSwKICAgIFJ1bGUoCiAgICAgICAgaWQ9ImdpdGxhYi10b2tlbiIsCiAgICAgICAgZGVzY3JpcHRpb249IkdpdExhYiBwZXJzb25hbCBhY2Nlc3MgdG9rZW4iLAogICAgICAgIHBhdHRlcm49cmUuY29tcGlsZShyIlxiKGdscGF0LVthLXpBLVowLTlfXC1dezIwfSlcYiIpLAogICAgICAgIHNlY3JldF9ncm91cD0xLAogICAgKSwKICAgIFJ1bGUoCiAgICAgICAgaWQ9InNsYWNrLXRva2VuIiwKICAgICAgICBkZXNjcmlwdGlvbj0iU2xhY2sgdG9rZW4iLAogICAgICAgIHBhdHRlcm49cmUuY29tcGlsZShyIlxiKHhhcHAtWzAtOUEtWmEtelwtXXsxMH0tWzAtOUEtWmEtelwtXXsxMCx9KVxiIiksCiAgICAgICAgc2VjcmV0X2dyb3VwPTEsCiAgICApLAogICAgUnVsZSgKICAgICAgICBpZD0ic3RyaXBlLWxpdmUta2V5IiwKICAgICAgICBkZXNjcmlwdGlvbj0iU3RyaXBlIGxpdmUgc2VjcmV0IGtleSIsCiAgICAgICAgcGF0dGVybj1yZS5jb21waWxlKHIiXGIoc2tfbGl2ZV9bMC05YS16QS1aXXsyNH0pXGIiKSwKICAgICAgICBzZWNyZXRfZ3JvdXA9MSwKICAgICksCiAgICBSdWxlKAogICAgICAgIGlkPSJnb29nbGUtYXBpLWtleSIsCiAgICAgICAgZGVzY3JpcHRpb249Ikdvb2dsZSBBUEkga2V5IiwKICAgICAgICBwYXR0ZXJuPXJlLmNvbXBpbGUociJcYihBSXphWzAtOUEtWmEtel9cLV17MzV9KVxiIiksCiAgICAgICAgc2VjcmV0X2dyb3VwPTEsCiAgICApLAogICAgUnVsZSgKICAgICAgICBpZD0icHJpdmF0ZS1rZXktaW5saW5lIiwKICAgICAgICBkZXNjcmlwdGlvbj0iSW5saW5lIFJTQSBwcml2YXRlIGtleSBib2R5IiwKICAgICAgICBwYXR0ZXJuPXJlLmNvbXBpbGUoCiAgICAgICAgICAgIHIiLS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLVtBLVphLXowLTkrLz1cc117NjR9IgogICAgICAgICksCiAgICApLApdCgoKIyBQYXRocyB0aGF0IGFyZSBrbm93biB0byBjb250YWluIG5vbi1zZWNyZXQgZml4dHVyZXMgKGZvciBleGFtcGxlIHRoZQojIHNlbGYtdGVzdCBjYW5hcnkpLiBUaGVzZSBhcmUgc2tpcHBlZCBkdXJpbmcgYSByZWd1bGFyIHJ1biBidXQgbm90IGR1cmluZyBzZWxmLXRlc3QuCkZJWFVSRV9QQVRIUyA9IHsKICAgICIuZ2l0aHViL3NjcmlwdHMvc2Nhbl9zZWNyZXRzLnB5IiwKICAgICIuZ2l0aHViL3NlY3JldC1zY2FubmluZy9hbGxvd2xpc3QudHh0IiwKfQoKCmRlZiBmaW5nZXJwcmludChydWxlX2lkOiBzdHIsIHNlY3JldDogc3RyKSAtPiBzdHI6CiAgICAiIiJSZXR1cm4gYSBzdGFibGUgc2hvcnQgaGFzaCBvZiB0aGUgc2VjcmV0IGZvciBhbGxvd2xpc3QgbWF0Y2hpbmcuIiIiCiAgICBkaWdlc3QgPSBoYXNobGliLnNoYTI1NihmIntydWxlX2lkfTp7c2VjcmV0fSIuZW5jb2RlKCkpLmhleGRpZ2VzdCgpCiAgICByZXR1cm4gZGlnZXN0WzoxNl0KCgpkZWYgbG9hZF9hbGxvd2xpc3QocGF0aDogT3B0aW9uYWxbUGF0aF0pIC0+IHNldDoKICAgICIiIkxvYWQgYWxsb3dsaXN0IGZpbmdlcnByaW50cy4gRW1wdHkgbGluZXMgYW5kIGNvbW1lbnRzIGFyZSBpZ25vcmVkLiIiIgogICAgYWxsb3dlZDogc2V0ID0gc2V0KCkKICAgIGlmIHBhdGggaXMgTm9uZSBvciBub3QgcGF0aC5leGlzdHMoKToKICAgICAgICByZXR1cm4gYWxsb3dlZAogICAgZm9yIGxpbmUgaW4gcGF0aC5yZWFkX3RleHQoZW5jb2Rpbmc9InV0Zi04Iikuc3BsaXRsaW5lcygpOgogICAgICAgIHN0cmlwcGVkID0gbGluZS5zdHJpcCgpCiAgICAgICAgaWYgbm90IHN0cmlwcGVkIG9yIHN0cmlwcGVkLnN0YXJ0c3dpdGgoIiMiKToKICAgICAgICAgICAgY29udGludWUKICAgICAgICBhbGxvd2VkLmFkZChzdHJpcHBlZCkKICAgIHJldHVybiBhbGxvd2VkCgoKZGVmIGl0ZXJfYWRkZWRfbGluZXMoYmFzZTogc3RyLCBoZWFkOiBzdHIpIC0+IEl0ZXJhYmxlW1R1cGxlW3N0ciwgaW50LCBzdHJdXToKICAgICIiIllpZWxkIChmaWxlX3BhdGgsIGxpbmVfbnVtYmVyLCBsaW5lX3RleHQpIGZvciBsaW5lcyBhZGRlZCBiZXR3ZWVuIGJhc2UgYW5kIGhlYWQuIiIiCiAgICBwcm9jID0gc3VicHJvY2Vzcy5ydW4oCiAgICAgICAgWyJnaXQiLCAiZGlmZiIsICItLVVuaWZpZWQ9MCIsICItLW5vLWNvbG9yIiwgYmFzZSwgaGVhZF0sCiAgICAgICAgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwKICAgICAgICB0ZXh0PVRydWUsCiAgICAgICAgY2hlY2s9RmFsc2UsCiAgICApCiAgICBpZiBwcm9jLnJldHVybmNvZGUgbm90IGluICgwLCAxKToKICAgICAgICBwcmludChmImdpdCBkaWZmIGZhaWxlZDogJHtwcm9jLnN0ZGVycn0iLCBmaWxlPXN5cy5zdGRlcnIpCiAgICAgICAgc3lzLmV4aXQoMikKCiAgICBjdXJyZW50X2ZpbGU6IE9wdGlvbmFsW3N0cl0gPSBOb25lCiAgICBjdXJyZW50X2xpbmU6IE9wdGlvbmFsW2ludF0gPSBOb25lCiAgICBmb3IgcmF3IGluIHByb2Muc3Rkb3V0LnNwbGl0bGluZXMoKToKICAgICAgICBpZiByYXcuc3RhcnRzd2l0aCgiKysrIGIiKToKICAgICAgICAgICAgY3VycmVudF9maWxlID0gcmF3WzY6XQogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIHJhdy5zdGFydHN3aXRoKCJAQCIpOgogICAgICAgICAgICBtYXRjaCA9IHJlLnNlYXJjaChyIlwrKFxkKykiLCByYXcpCiAgICAgICAgICAgIGlmIG1hdGNoOgogICAgICAgICAgICAgICAgY3VycmVudF9saW5lID0gaW50KG1hdGNoLmdyb3VwKDEpKQogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIHJhdy5zdGFydHN3aXRoKCIrIikgYW5kIG5vdCByYXcuc3RhcnRzd2l0aCgiKysrIik6CiAgICAgICAgICAgIGlmIGN1cnJlbnRfZmlsZSBpcyBub3QgTm9uZSBhbmQgY3VycmVudF9saW5lIGlzIG5vdCBOb25lOgogICAgICAgICAgICAgICAgeWllbGQgY3VycmVudF9maWxlLCBjdXJyZW50X2xpbmUsIHJhd1sxOl0KICAgICAgICAgICAgICAgIGN1cnJlbnRfbGluZSArPSAxCgoKZGVmIHNjYW5fbGluZShsaW5lOiBzdHIsIGFsbG93bGlzdDogc2V0LCBza2lwX2ZpeHR1cmVzOiBib29sLCBmaWxlX3BhdGg6IHN0cikgLT4gTGlzdFtkaWN0XToKICAgIGZpbmRpbmdzOiBMaXN0W2RpY3RdID0gW10KICAgIGlmIG5vdCBza2lwX2ZpeHR1cmVzIGFuZCBmaWxlX3BhdGggaW4gRklYVFVSRV9QQVRIUzoKICAgICAgICByZXR1cm4gZmluZGluZ3MKICAgIGZvciBydWxlIGluIFJVTEVTOgogICAgICAgIGZvciBtYXRjaCBpbiBydWxlLnBhdHRlcm4uZmluZGl0ZXIobGluZSk6CiAgICAgICAgICAgIHNlY3JldCA9IG1hdGNoLmdyb3VwKHJ1bGUuc2VjcmV0X2dyb3VwKSBpZiBydWxlLnNlY3JldF9ncm91cCBlbHNlIG1hdGNoLmdyb3VwKDApCiAgICAgICAgICAgIGlmIG5vdCBzZWNyZXQ6CiAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICBmcCA9IGZpbmdlcnByaW50KHJ1bGUuaWQsIHNlY3JldCkKICAgICAgICAgICAgaWYgZnAgaW4gYWxsb3dsaXN0OgogICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICAgICAgZmluZGluZ3MuYXBwZW5kKAogICAgICAgICAgICAgICAgewogICAgICAgICAgICAgICAgICAgICJydWxlIjogcnVsZS5pZCwKICAgICAgICAgICAgICAgICAgICAiZGVzY3JpcHRpb24iOiBydWxlLmRlc2NyaXB0aW9uLAogICAgICAgICAgICAgICAgICAgICJmaW5nZXJwcmludCI6IGZwLAogICAgICAgICAgICAgICAgfQogICAgICAgICAgICApCiAgICByZXR1cm4gZmluZGluZ3MKCgpkZWYgcnVuX3NjYW4oYmFzZTogc3RyLCBoZWFkOiBzdHIsIGFsbG93bGlzdDogc2V0LCBza2lwX2ZpeHR1cmVzOiBib29sKSAtPiBMaXN0W2RpY3RdOgogICAgcmVzdWx0czogTGlzdFtkaWN0XSA9IFtdCiAgICBmb3IgZmlsZV9wYXRoLCBsaW5lX25vLCBsaW5lIGluIGl0ZXJfYWRkZWRfbGluZXMoYmFzZSwgaGVhZCk6CiAgICAgICAgZm9yIGZpbmRpbmcgaW4gc2Nhbl9saW5lKGxpbmUsIGFsbG93bGlzdCwgc2tpcF9maXh0dXJlcywgZmlsZV9wYXRoKToKICAgICAgICAgICAgcmVzdWx0cy5hcHBlbmQoCiAgICAgICAgICAgICAgICB7CiAgICAgICAgICAgICAgICAgICAgImZpbGUiOiBmaWxlX3BhdGgsCiAgICAgICAgICAgICAgICAgICAgImxpbmUiOiBsaW5lX25vLAogICAgICAgICAgICAgICAgICAgICJydWxlIjogZmluZGluZ1sicnVsZSJdLAogICAgICAgICAgICAgICAgICAgICJkZXNjcmlwdGlvbiI6IGZpbmRpbmdbImRlc2NyaXB0aW9uIl0sCiAgICAgICAgICAgICAgICAgICAgImZpbmdlcnByaW50IjogZmluZGluZ1siZmluZ2VycHJpbnQiXSwKICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgKQogICAgcmV0dXJuIHJlc3VsdHMKCgpkZWYgc2VsZl90ZXN0KGFsbG93bGlzdDogc2V0KSAtPiBpbnQ6CiAgICAiIiJQcm92ZSB0aGUgc2Nhbm5lciBkZXRlY3RzIGEgc3ludGhldGljIGNhbmFyeSBhbmQgdGhhdCB0aGUgYWxsb3dsaXN0CiAgICBzdXBwcmVzc2VzIGl0IHdoZW4gaXRzIGZpbmdlcnByaW50IGlzIHByZXNlbnQuIFJldHVybnMgMCBvbiBzdWNjZXNzLiIiIgogICAgZmluZGluZ3MgPSBzY2FuX2xpbmUoQ0FOQVJZX0xJTkUsIGFsbG93bGlzdCwgc2tpcF9maXh0dXJlcz1UcnVlLCBmaWxlX3BhdGg9IiIpCiAgICBpZiBub3QgZmluZGluZ3M6CiAgICAgICAgcHJpbnQoInNlbGYtdGVzdCBGQUlMRUQ6IGNhbmFyeSBzZWNyZXQgd2FzIG5vdCBkZXRlY3RlZCIsIGZpbGU9c3lzLnN0ZGVycikKICAgICAgICByZXR1cm4gMQogICAgcHJpbnQoInNlbGYtdGVzdCBPSzogY2FuYXJ5IHNlY3JldCBkZXRlY3RlZCBieSBydWxlICIKICAgICAgICAgIGYie2ZpbmRpbmdzWzBdWydydWxlJ119IChmaW5nZXJwcmludCB7ZmluZGluZ3NbMF1bJ2ZpbmdlcnByaW50J119KSIpCiAgICByZXR1cm4gMAoKCmRlZiBtYWluKCkgLT4gaW50OgogICAgcGFyc2VyID0gYXJncGFyc2UuQXJndW1lbnRQYXJzZXIoZGVzY3JpcHRpb249IlNjYW4gYWRkZWQgbGluZXMgZm9yIGNvbW1pdHRlZCBzZWNyZXRzLiIpCiAgICBwYXJzZXIuYWRkX2FyZ3VtZW50KCItLWJhc2UiLCBoZWxwPSJCYXNlIGNvbW1pdCBzaGEiKQogICAgcGFyc2VyLmFkZF9hcmd1bWVudCgiLS1oZWFkIiwgaGVscD0iSGVhZCBjb21taXQgc2hhIikKICAgIHBhcnNlci5hZGRfYXJndW1lbnQoCiAgICAgICAgIi0tYWxsb3dsaXN0IiwKICAgICAgICBkZWZhdWx0PSIuZ2l0aHViL3NlY3JldC1zY2FubmluZy9hbGxvd2xpc3QudHh0IiwKICAgICAgICBoZWxwPSJQYXRoIHRvIHRoZSBhbGxvd2xpc3QgZmlsZSAoZmluZ2VycHJpbnRzKSIsCiAgICApCiAgICBwYXJzZXIuYWRkX2FyZ3VtZW50KCItLXJlcG9ydCIsIGRlZmF1bHQ9Tm9uZSwgaGVscD0iV3JpdGUgSlNPTiByZXBvcnQgdG8gdGhpcyBwYXRoIikKICAgIHBhcnNlci5hZGRfYXJndW1lbnQoCiAgICAgICAgIi0tc2VsZi10ZXN0IiwKICAgICAgICBhY3Rpb249InN0b3JlX3RydWUiLAogICAgICAgIGhlbHA9IlZlcmlmeSB0aGUgc2Nhbm5lciBkZXRlY3RzIHRoZSBzeW50aGV0aWMgY2FuYXJ5IHNlY3JldCIsCiAgICApCiAgICBhcmdzID0gcGFyc2VyLnBhcnNlX2FyZ3MoKQoKICAgIGFsbG93bGlzdCA9IGxvYWRfYWxsb3dsaXN0KFBhdGgoYXJncy5hbGxvd2xpc3QpIGlmIGFyZ3MuYWxsb3dsaXN0IGVsc2UgTm9uZSkKCiAgICBpZiBhcmdzLnNlbGZfdGVzdDoKICAgICAgICByZXR1cm4gc2VsZl90ZXN0KGFsbG93bGlzdCkKCiAgICBpZiBub3QgYXJncy5iYXNlIG9yIG5vdCBhcmdzLmhlYWQ6CiAgICAgICAgcHJpbnQoImVycm9yOiAtLWJhc2UgYW5kIC0taGVhZCBhcmUgcmVxdWlyZWQiLCBmaWxlPXN5cy5zdGRlcnIpCiAgICAgICAgcmV0dXJuIDIKCiAgICByZXN1bHRzID0gcnVuX3NjYW4oYXJncy5iYXNlLCBhcmdzLmhlYWQsIGFsbG93bGlzdCwgc2tpcF9maXh0dXJlcz1GYWxzZSkKCiAgICBpZiBhcmdzLnJlcG9ydDoKICAgICAgICBQYXRoKGFyZ3MucmVwb3J0KS53cml0ZV90ZXh0KAogICAgICAgICAgICBqc29uLmR1bXBzKHsiZmluZGluZ3MiOiByZXN1bHRzLCAiY291bnQiOiBsZW4ocmVzdWx0cyl9LCBpbmRlbnQ9MiksCiAgICAgICAgICAgIGVuY29kaW5nPSJ1dGYtOCIsCiAgICAgICAgKQoKICAgIGlmIG5vdCByZXN1bHRzOgogICAgICAgIHByaW50KCJzZWNyZXQgc2NhbiBjbGVhbjogbm8gY3JlZGVudGlhbHMgZGV0ZWN0ZWQiKQogICAgICAgIHJldHVybiAwCgogICAgcHJpbnQoZiJzZWNyZXQgc2NhbiBGQUlMRUQ6IHtsZW4ocmVzdWx0cyl9IHBvdGVudGlhbCBzZWNyZXQocykgZGV0ZWN0ZWQiLCBmaWxlPXN5cy5zdGRlcnIpCiAgICBmb3IgZmluZGluZyBpbiByZXN1bHRzOgogICAgICAgICMgTmV2ZXIgcHJpbnQgdGhlIHNlY3JldCB2YWx1ZSBpdHNlbGYuCiAgICAgICAgcHJpbnQoCiAgICAgICAgICAgIGYne2ZpbmRpbmdbImZpbGUiXX06e2ZpbmRpbmdbImxpbmUiXX0gJwogICAgICAgICAgICBmJ3tmaW5kaW5nWyJydWxlIl19ICh7ZmluZGluZ1siZGVzY3JpcHRpb24iXX0pICcKICAgICAgICAgICAgZidmaW5nZXJwcmludD17ZmluZGluZ1siZmluZ2VycHJpbnQiXX0nLAogICAgICAgICAgICBmaWxlPXN5cy5zdGRlcnIsCiAgICAgICAgKQogICAgcHJpbnQoCiAgICAgICAgIlJlbWVkaWF0aW9uOiByb3RhdGUgdGhlIGNyZWRlbnRpYWwgZm9sbG93aW5nIGRvY3Mvc2VjcmV0LXJvdGF0aW9uLXByb2NlZHVyZS5tZCwgIgogICAgICAgICJ0aGVuIHJlbW92ZSBpdCBmcm9tIHRoZSBjb21taXQuIElmIHRoaXMgaXMgYSBmYWxzZSBwb3NpdGl2ZSwgYWRkIHRoZSAiCiAgICAgICAgImZpbmdlcnByaW50IGFib3ZlIHRvIC5naXRodWIvc2VjcmV0LXNjYW5uaW5nL2FsbG93bGlzdC50eHQuIiwKICAgICAgICBmaWxlPXN5cy5zdGRlcnIsCiAgICApCiAgICByZXR1cm4gMQoKCmlmIF9fbmFtZV9fID09ICJfX21haW5fXyI6CiAgICBzeXMuZXhpdChtYWluKCkpCg==
+#!/usr/bin/env python3
+"""Committed credential scanner.
+
+Reads git diff between a base and head commit and flags added lines that
+match known secret signatures (private keys, API tokens, cloud credentials).
+
+Design guarantees:
+* Secret values are NEVER written to logs or to the report. Only the rule id,
+  file path, line number and a fixed-length fingerprint hash are emitted.
+* False positives are suppressed via an allowlist file that matches on the
+  fingerprint hash (not the raw secret), so the allowlist itself never contains
+  a secret value.
+* Runtime secret delivery must go through workload identity, never through
+  user data or Terraform outputs. Added lines that embed secrets in user data
+  or Terraform output blocks are flagged with dedicated rules so the
+  workload-identity boundary is enforced at review time.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, List, Optional, Tuple
+
+
+# Synthetic canary value used only by --self-test. It is deliberately
+# formatted like a real AWS access key but is not a valid credential.
+CANARY_SECRET = "AKIAIOSFODNN7EXAMPLE12"
+CANARY_LINE = f'aws_access_key_id = "{CANARY_SECRET}"'
+
+
+@dataclass
+class Rule:
+    id: str
+    description: str
+    pattern: re.Pattern
+    secret_group: int = 0
+
+
+# Ordered by impact: private keys and high-entropy tokens first.
+RULES: List[Rule] = [
+    Rule(
+        id="private-key-block",
+        description="Private key block header",
+        pattern=re.compile(
+            r"-----BEGIN (?:RSA|DSA|EC|OPENSSH|PGP|ENCRYPTED) PRIVATE KEY-----"
+        ),
+    ),
+    Rule(
+        id="aws-access-key-id",
+        description="AWS access key id",
+        pattern=re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
+        secret_group=1,
+    ),
+    Rule(
+        id="aws-secret-access-key",
+        description="AWS secret access key",
+        pattern=re.compile(
+            r"aws_secret_access_key\s*=\s*[\"']([A-Za-z0-9/\+]{40})[\"']"
+        ),
+        secret_group=1,
+    ),
+    Rule(
+        id="github-token",
+        description="GitHub personal access token",
+        pattern=re.compile(r"\b(ghp_[a-zA-Z0-9]{36}|gho_[a-zA-Z0-9]{36}|ghu_[a-zA-Z0-9]{36}|ghs_[a-zA-Z0-9]{36})\b"),
+        secret_group=1,
+    ),
+    Rule(
+        id="gitlab-token",
+        description="GitLab personal access token",
+        pattern=re.compile(r"\b(glpat-[a-zA-Z0-9_\-]{20})\b"),
+        secret_group=1,
+    ),
+    Rule(
+        id="slack-token",
+        description="Slack token",
+        pattern=re.compile(r"\b(xapp-[0-9A-Za-z\-]{10}-[0-9A-Za-z\-]{10,})\b"),
+        secret_group=1,
+    ),
+    Rule(
+        id="stripe-live-key",
+        description="Stripe live secret key",
+        pattern=re.compile(r"\b(sk_live_[0-9a-zA-Z]{24})\b"),
+        secret_group=1,
+    ),
+    Rule(
+        id="google-api-key",
+        description="Google API key",
+        pattern=re.compile(r"\b(AIza[0-9A-Za-z_\-]{35})\b"),
+        secret_group=1,
+    ),
+    Rule(
+        id="private-key-inline",
+        description="Inline RSA private key body",
+        pattern=re.compile(
+            r"-----BEGIN RSA PRIVATE KEY-----[A-Za-z0-9+/=\s]{64}"
+        ),
+    ),
+    # Workload-identity boundary rules: secrets must not be delivered through
+    # user data or Terraform outputs. These flag the delivery mechanism itself
+    # so runtime secrets stay centralized behind workload identity.
+    Rule(
+        id="secret-in-user-data",
+        description="Secret embedded in instance user data",
+        pattern=re.compile(
+            r"(?i)(user[_-]?data|cloud[_-]?init|metadata[_-]?startup[_-]?script)"
+            r"[^\n]{0,80}(?:secret|password|token|api[_-]?key|credential)"
+        ),
+    ),
+    Rule(
+        id="secret-in-terraform-output",
+        description="Secret exposed through Terraform output",
+        pattern=re.compile(
+            r"(?i)output\s+\"[^\"]*(?:secret|password|token|key|credential)[^\"]*\""
+        ),
+    ),
+]
+
+
+# Paths that are known to contain non-secret fixtures (for example the
+# self-test canary). These are skipped during a regular run but not during
+# self-test.
+FIXTURE_PATHS = {
+    ".github/scripts/scan_secrets.py",
+    ".github/secret-scanning/allowlist.txt",
+}
+
+
+def fingerprint(rule_id: str, secret: str) -> str:
+    """Return a stable short hash of the secret for allowlist matching."""
+    digest = hashlib.sha256(f"{rule_id}:{secret}".encode()).hexdigest()
+    return digest[:16]
+
+
+def load_allowlist(path: Optional[Path]) -> set:
+    """Load allowlist fingerprints. Empty lines and comments are ignored."""
+    allowed: set = set()
+    if path is None or not path.exists():
+        return allowed
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        allowed.add(stripped)
+    return allowed
+
+
+def iter_added_lines(base: str, head: str) -> Iterable[Tuple[str, int, str]]:
+    """Yield (file_path, line_number, line_text) for lines added between base and head."""
+    proc = subprocess.run(
+        ["git", "diff", "--unified=0", "--no-color", base, head],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):
+        print(f"git diff failed: {proc.stderr}", file=sys.stderr)
+        sys.exit(2)
+
+    current_file: Optional[str] = None
+    current_line: Optional[int] = None
+    for raw in proc.stdout.splitlines():
+        if raw.startswith("+++ b"):
+            current_file = raw[6:]
+            continue
+        if raw.startswith("@@"):
+            match = re.search(r"\+(\d+)", raw)
+            if match:
+                current_line = int(match.group(1))
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            if current_file is not None and current_line is not None:
+                yield current_file, current_line, raw[1:]
+                current_line += 1
+
+
+def scan_line(line: str, allowlist: set, skip_fixtures: bool, file_path: str) -> List[dict]:
+    findings: List[dict] = []
+    if not skip_fixtures and file_path in FIXTURE_PATHS:
+        return findings
+    for rule in RULES:
+        for match in rule.pattern.finditer(line):
+            secret = match.group(rule.secret_group) if rule.secret_group else match.group(0)
+            if not secret:
+                continue
+            fp = fingerprint(rule.id, secret)
+            if fp in allowlist:
+                continue
+            findings.append(
+                {
+                    "rule": rule.id,
+                    "description": rule.description,
+                    "fingerprint": fp,
+                }
+            )
+    return findings
+
+
+def run_scan(base: str, head: str, allowlist: set, skip_fixtures: bool) -> List[dict]:
+    results: List[dict] = []
+    for file_path, line_no, line in iter_added_lines(base, head):
+        for finding in scan_line(line, allowlist, skip_fixtures, file_path):
+            results.append(
+                {
+                    "file": file_path,
+                    "line": line_no,
+                    **finding,
+                }
+            )
+    return results
+
+
+def self_test() -> int:
+    """Verify the scanner detects the canary and never leaks the raw secret."""
+    findings = scan_line(CANARY_LINE, set(), True, "canary.txt")
+    if not findings:
+        print("self-test failed: canary not detected", file=sys.stderr)
+        return 1
+    serialized = json.dumps(findings)
+    if CANARY_SECRET in serialized:
+        print("self-test failed: raw secret leaked into report", file=sys.stderr)
+        return 1
+    # Allowlist suppression must work on fingerprint, not raw value.
+    fp = findings[0]["fingerprint"]
+    suppressed = scan_line(CANARY_LINE, {fp}, True, "canary.txt")
+    if suppressed:
+        print("self-test failed: allowlist did not suppress finding", file=sys.stderr)
+        return 1
+    # Workload-identity boundary rules must fire on user data / TF outputs.
+    if not scan_line('user_data = "secret=abc"', set(), True, "main.tf"):
+        print("self-test failed: user-data rule did not fire", file=sys.stderr)
+        return 1
+    if not scan_line('output "db_password" { value = x }', set(), True, "main.tf"):
+        print("self-test failed: terraform-output rule did not fire", file=sys.stderr)
+        return 1
+    print("self-test passed")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Scan git diff for committed secrets.")
+    parser.add_argument("--base", help="Base commit for the diff.")
+    parser.add_argument("--head", help="Head commit for the diff.")
+    parser.add_argument("--allowlist", type=Path, default=None)
+    parser.add_argument("--report", type=Path, default=None)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return self_test()
+
+    if not args.base or not args.head:
+        parser.error("--base and --head are required unless --self-test is set")
+
+    allowlist = load_allowlist(args.allowlist)
+    results = run_scan(args.base, args.head, allowlist, skip_fixtures=False)
+
+    report = {"findings": results, "count": len(results)}
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    else:
+        print(json.dumps(report, indent=2))
+
+    return 1 if results else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

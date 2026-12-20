@@ -18,6 +18,8 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[releases/staged-deployment-checklist.md](./releases/staged-deployment-checklist.md)** | Ordered, auditable staged deployment, verification, sign-off, and rollback procedure | Current |
 | **[MAINTAINER_HANDOFF_CHECKLIST.md](./MAINTAINER_HANDOFF_CHECKLIST.md)** | Critical-component maintainer ownership transfer, access rotation, and continuity checklist | Current |
 | **[OPENAPI_CLIENT_GENERATION.md](./OPENAPI_CLIENT_GENERATION.md)** | Guide for generating client SDKs in TypeScript, Python, and Rust | Current |
+| **[API_CHANGELOG.md](./API_CHANGELOG.md)** | Deterministic, machine-readable route/field/error changelog generated from OpenAPI diffs | Current |
+| **[API_FUZZING.md](./API_FUZZING.md)** | Bounded black-box fuzzing for request bodies, queries, IDs and metadata | Current |
 | **[SMART_CONTRACT_DEPLOYMENT_GUIDE.md](./SMART_CONTRACT_DEPLOYMENT_GUIDE.md)** | Step-by-step guide for deploying PrediFi smart contracts to Stellar testnet and mainnet | Current |
 | **[quickstart.md](./quickstart.md)** | Quick start guide for developers | Current |
 | **[ARCHITECTURE_OVERVIEW.md](./ARCHITECTURE_OVERVIEW.md)** | System architecture and component overview | Current |
@@ -37,6 +39,7 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[faq.md](./faq.md)** | Frequently asked questions | Current |
 | **[project-structure.md](./project-structure.md)** | Repository and project organization | Current |
 | **[local-development.md](./local-development.md)** | Local development environment setup | Current |
+| **[DEVCONTAINER_PROFILE.md](./DEVCONTAINER_PROFILE.md)** | Reproducible Dev Container profile, failure handling, and host compatibility | Current |
 | **[running-tests.md](./running-tests.md)** | Testing procedures and guidelines | Current |
 | **[ACCESSIBILITY.md](./ACCESSIBILITY.md)** | Accessibility features and compliance | Current |
 | **[ADVANCED_HEALTH_CHECKS.md](./ADVANCED_HEALTH_CHECKS.md)** | Advanced health check configuration and monitoring | Current |
@@ -51,6 +54,7 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[adr/README.md](./adr/README.md)** | ADR workflow, status values, and decision index | Current |
 | **[adr/TEMPLATE.md](./adr/TEMPLATE.md)** | Concise template for proposed architecture decisions | Current |
 | **[adr/0001-contract-state-authoritative.md](./adr/0001-contract-state-authoritative.md)** | Contract state authority and event-derived backend projections | Accepted |
+| **[adr/0002-production-egress-controls.md](./adr/0002-production-egress-controls.md)** | Default-deny production egress controls, failure handling, and rollout compatibility | Accepted |
 
 ### Security & Audit Documents
 

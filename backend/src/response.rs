@@ -155,6 +155,8 @@ pub mod error_codes {
     pub const NOTIFICATION_NOT_FOUND: &str = "NOTIFICATION_NOT_FOUND";
     /// A resource (e.g. a portfolio export artifact) existed but has expired.
     pub const RESOURCE_EXPIRED: &str = "RESOURCE_EXPIRED";
+    pub const STALE_POOL_STATE: &str = "STALE_POOL_STATE";
+    pub const UNSUPPORTED_POOL_STATE: &str = "UNSUPPORTED_POOL_STATE";
 }
 
 /// Whether a request that failed with `code` may succeed if retried unchanged.

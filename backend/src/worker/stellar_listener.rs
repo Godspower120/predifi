@@ -7,11 +7,16 @@
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio::time::interval;
 use tracing::{error, info, instrument, warn};
 
+use crate::event_identity::{self, EventIdentity, MissingIdentity};
+use crate::load_shed::{self, HealthSignal, LoadShedder, WorkClass};
+use crate::metrics::Metrics;
 use crate::redis_cache::RedisCache;
 use crate::worker::queue::{job_kind_from_topics, Job, JobQueue};
 
@@ -195,6 +200,36 @@ pub struct StellarEvent {
     pub topics: Option<Vec<String>>,
     /// Arbitrary JSON payload decoded from the event's XDR data field.
     pub data: Option<Value>,
+    /// Hash of the transaction that emitted the event, when the provider
+    /// reports it (canonical identity component, see #443).
+    #[serde(
+        default,
+        rename = "txHash",
+        alias = "transactionId",
+        alias = "tx"
+    )]
+    pub tx_hash: Option<String>,
+    /// Index of the operation that emitted the event within its transaction.
+    #[serde(default, rename = "operationIndex", alias = "operation")]
+    pub operation_index: Option<u32>,
+    /// Position of the event within its operation.
+    #[serde(
+        default,
+        rename = "eventIndex",
+        alias = "event_index",
+        alias = "position"
+    )]
+    pub event_index: Option<u32>,
+    /// RFC3339 close time of the ledger containing the event, when the
+    /// provider reports it (projection-lag input, see #444).
+    #[serde(
+        default,
+        rename = "ledgerCloseAt",
+        alias = "ledgerClosedAt",
+        alias = "ledgerCloseTime",
+        alias = "closeTime"
+    )]
+    pub ledger_close_at: Option<String>,
 }
 
 impl StellarEvent {
@@ -227,6 +262,110 @@ pub async fn save_cursor(pool: &PgPool, ledger: u64) {
     if let Err(e) = crate::db::save_checkpoint(pool, STATE_KEY, ledger).await {
         warn!(error = %e, "failed to persist ledger cursor");
     }
+}
+
+// ── Canonical event identity (#443) ───────────────────────────────────────────
+
+/// Derive the canonical identity of a provider-reported event on `network`.
+///
+/// Identity comes from chain coordinates (network, ledger, transaction,
+/// operation, event position), never from the provider-assigned opaque id;
+/// see [`crate::event_identity`]. When the provider omits the transaction
+/// coordinates the identity falls back behind a `provider:` namespace so it
+/// can still be deduplicated within that provider's deliveries.
+fn event_identity_for(
+    network: &str,
+    event: &StellarEvent,
+) -> Result<EventIdentity, MissingIdentity> {
+    event_identity::identity_for(
+        network,
+        event.ledger,
+        event.tx_hash.as_deref(),
+        event.operation_index,
+        event.event_index,
+        Some(&event.id),
+    )
+}
+
+/// Deduplication key for an event, or a synthetic unique key when no identity
+/// could be derived.
+///
+/// The synthetic form keeps unidentifiable events flowing through projection
+/// (dropping them would lose chain data) while ensuring they are processed
+/// exactly once per delivery.
+fn dedupe_key_for(network: &str, event: &StellarEvent, ordinal: usize) -> (String, bool) {
+    match event_identity_for(network, event) {
+        Ok(identity) => (identity.key, identity.is_fallback),
+        Err(_) => (format!("unidentified:{ordinal}"), true),
+    }
+}
+
+/// Reduce a provider delivery to one entry per canonical event identity,
+/// preserving delivery order (#443).
+///
+/// The same event reported twice in one batch — with reassigned provider ids
+/// or in a different position — projects once. Events with no derivable
+/// identity are always kept.
+pub fn dedupe_batch(network: &str, events: &[StellarEvent]) -> (Vec<StellarEvent>, usize) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut unique = Vec::with_capacity(events.len());
+    let mut duplicates = 0usize;
+
+    for (ordinal, event) in events.iter().enumerate() {
+        let (key, _fallback) = dedupe_key_for(network, event, ordinal);
+        if seen.insert(key) {
+            unique.push(event.clone());
+        } else {
+            duplicates += 1;
+            info!(
+                provider_event_id = %event.id,
+                ledger = event.ledger,
+                "dropping duplicate delivery of an already-seen event identity"
+            );
+        }
+    }
+    (unique, duplicates)
+}
+
+// ── Projection lag measurement (#444) ────────────────────────────────────────
+
+/// Parse an RPC-provided ledger close timestamp (RFC3339) into Unix seconds.
+pub fn parse_ledger_close_time(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value.trim())
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+/// Seconds between a ledger closing and a moment after projection.
+///
+/// Saturates at zero: a clock skew that puts "now" before the close time
+/// must not report negative freshness.
+pub fn projection_lag_seconds(now_unix: i64, ledger_close_unix: i64) -> f64 {
+    now_unix.saturating_sub(ledger_close_unix).max(0) as f64
+}
+
+/// Ledgers between the RPC-reported network head and the last projected
+/// ledger. Saturates at zero for heads at or below the projection.
+pub fn projection_lag_ledgers(head_ledger: u64, projected_ledger: u64) -> u64 {
+    head_ledger.saturating_sub(projected_ledger)
+}
+
+/// Ledger-level projection metadata extracted from a committed batch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommitSummary {
+    /// Highest ledger sequence projected by the batch.
+    pub projected_ledger: Option<u64>,
+    /// Close time (Unix seconds) of that ledger, when the provider supplied it.
+    pub ledger_close_unix: Option<i64>,
+    /// Canonical events applied by the batch.
+    pub applied_events: usize,
+    /// Deliveries skipped because their identity was already projected
+    /// (in-batch duplicates or already-processed queue entries).
+    pub duplicate_deliveries: usize,
+    /// `prediction_placed` events projected (broadcast candidates).
+    pub predictions: usize,
+    /// Whether a `pool_created` event was projected.
+    pub pool_created: bool,
 }
 
 // ── RPC call ──────────────────────────────────────────────────────────────────
@@ -319,8 +458,13 @@ pub async fn verify_capability_registry(
 /// Spawn the Stellar event listener as a background Tokio task.
 ///
 /// `rpc_url`   – Stellar RPC endpoint (e.g. `https://soroban-testnet.stellar.org`)
+/// `network`   – canonical network name (`testnet`, `futurenet`, `public`);
+///               part of every event identity, so deduplication never crosses
+///               networks (#443)
 /// `db`        – PostgreSQL connection pool used to persist the ledger cursor
 /// `event_bus` – broadcast channel; new predictions are published here
+/// `redis`     – Redis cache invalidated after durable commits
+/// `metrics`   – shared Prometheus metrics recorder, when available
 /// `timeout`   – maximum time to wait for an RPC response
 ///
 /// Returns the [`JoinHandle`] for the spawned task so the caller
@@ -331,16 +475,29 @@ pub async fn verify_capability_registry(
 /// > **Note:** prefer calling [`run_worker`] directly inside a
 /// > [`crate::tracing_context::spawn_worker`] closure so the task inherits a
 /// > named root span in the OTel trace backend.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     rpc_url: String,
+    network: String,
     db: PgPool,
     event_bus: crate::ws::EventBus,
     redis: RedisCache,
+    metrics: Option<Arc<Metrics>>,
     timeout: Duration,
     max_batch_size: usize,
 ) -> JoinHandle<()> {
     crate::tracing_context::spawn_worker("stellar_listener", async move {
-        run_worker(rpc_url, db, event_bus, redis, timeout, max_batch_size).await;
+        run_worker(
+            rpc_url,
+            network,
+            db,
+            event_bus,
+            redis,
+            metrics,
+            timeout,
+            max_batch_size,
+        )
+        .await;
     })
 }
 
@@ -357,14 +514,24 @@ fn reconnect_delay_secs(consecutive_failures: u32) -> u64 {
 
 /// The main polling loop for the Stellar event listener.
 ///
+/// Load shedding (#445): the loop owns a [`LoadShedder`] fed by one health
+/// observation per poll cycle. RPC fetch failures and failed batch commits
+/// both count as degraded cycles; once shedding engages, projection and
+/// checkpointing continue unchanged and only post-commit enrichment is
+/// deferred. The ledger cursor advances only after a durable commit, so no
+/// chain event is ever dropped or double-projected while shedding.
+///
 /// Exposed as `pub` so [`crate::server::run_with_signal`] can invoke it
 /// inside a [`crate::tracing_context::spawn_worker`] closure, which roots the
 /// entire listener under a named OTel span without double-spawning.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_worker(
     rpc_url: String,
+    network: String,
     db: PgPool,
     event_bus: crate::ws::EventBus,
     redis: RedisCache,
+    metrics: Option<Arc<Metrics>>,
     timeout: Duration,
     max_batch_size: usize,
 ) {
@@ -401,11 +568,20 @@ pub async fn run_worker(
     let mut cursor: u64 = crate::db::resolve_startup_checkpoint(&status, STATE_KEY, 1);
     let mut consecutive_failures: u32 = 0;
     let batch_size = max_batch_size.max(1);
-    info!(cursor, batch_size, "stellar listener starting");
+    let mut shedder = LoadShedder::with_defaults();
+    info!(cursor, batch_size, network = %network, "stellar listener starting");
 
     loop {
         if consecutive_failures == 0 {
             ticker.tick().await;
+        }
+
+        // Keep the queue gauges live every cycle (they previously only moved
+        // in tests), and expose the shed state alongside them.
+        if let Some(metrics) = metrics.as_deref() {
+            let health = worker_job_queue().health();
+            metrics.record_worker_queue_depth(health.pending_retries, health.dlq_depth);
+            metrics.record_indexer_load_shed(shedder.is_shedding());
         }
 
         match fetch_events(&client, &rpc_url, cursor).await {
@@ -418,7 +594,12 @@ pub async fn run_worker(
                 }
                 consecutive_failures = 0;
 
-                let count = result.events.len();
+                // Canonicalize the delivery before projection (#443): the
+                // same chain event reported twice — with a reassigned
+                // provider id or in a different position — reduces to one
+                // projection regardless of provider ordering.
+                let (events, duplicate_deliveries) = dedupe_batch(&network, &result.events);
+                let count = events.len();
                 if count > 0 {
                     if count > batch_size {
                         warn!(
@@ -432,13 +613,15 @@ pub async fn run_worker(
                         ledger_start = cursor,
                         latest_ledger = result.latest_ledger,
                         events = count,
+                        duplicate_deliveries,
                         batch_size,
                         "stellar events received"
                     );
 
                     let mut all_chunks_succeeded = true;
-                    let chunks: Vec<_> = result.events.chunks(batch_size).collect();
+                    let chunks: Vec<_> = events.chunks(batch_size).collect();
                     let total_chunks = chunks.len();
+                    let mut last_summary = CommitSummary::default();
 
                     for (idx, chunk) in chunks.into_iter().enumerate() {
                         let is_last = idx + 1 == total_chunks;
@@ -453,15 +636,19 @@ pub async fn run_worker(
                             &db,
                             &redis,
                             &event_bus,
+                            &network,
                             chunk,
                             next_checkpoint,
                             batch_size,
                             &FailureInjector::none(),
+                            shedder.allows(WorkClass::Enrichment),
+                            metrics.as_deref(),
                         )
                         .await
                         {
-                            Ok(()) => {
+                            Ok(summary) => {
                                 cursor = next_checkpoint;
+                                last_summary = summary;
                             }
                             Err(e) => {
                                 error!(
@@ -477,20 +664,69 @@ pub async fn run_worker(
                     }
 
                     if !all_chunks_succeeded {
+                        if shedder.observe(HealthSignal::DbFailure) {
+                            warn!("rpc/db degradation crossed the shedding threshold; pausing indexer enrichment");
+                        }
                         consecutive_failures += 1;
                         let delay = reconnect_delay_secs(consecutive_failures);
                         tokio::time::sleep(Duration::from_secs(delay)).await;
                         continue;
                     }
+
+                    // Direct ledger-close-to-projection measurement (#444):
+                    // record the close time of the newest durably projected
+                    // ledger plus the ledger-count gap to the reported head.
+                    // The seconds gauge is only written from provider close
+                    // times, never defaulted, so a missing input surfaces
+                    // through SloIndicatorDataMissing instead of reading fresh.
+                    if let Some(metrics) = metrics.as_deref() {
+                        if let Some(projected_ledger) = last_summary.projected_ledger {
+                            metrics.record_indexer_projection(
+                                projected_ledger,
+                                last_summary.ledger_close_unix,
+                                Some(result.latest_ledger),
+                            );
+                            if let Some(close) = last_summary.ledger_close_unix {
+                                let lag = projection_lag_seconds(
+                                    chrono::Utc::now().timestamp(),
+                                    close,
+                                );
+                                info!(
+                                    projected_ledger,
+                                    lag_seconds = lag,
+                                    lag_ledgers = projection_lag_ledgers(
+                                        result.latest_ledger,
+                                        projected_ledger
+                                    ),
+                                    "indexer projection freshness recorded"
+                                );
+                            }
+                        }
+                    }
+                    if shedder.observe(HealthSignal::DbSuccess) {
+                        info!("indexer enrichment resumed after sustained healthy cycles");
+                    }
                 } else {
+                    if duplicate_deliveries > 0 {
+                        info!(
+                            duplicate_deliveries,
+                            "delivery contained only duplicate event identities; nothing to project"
+                        );
+                    }
                     let new_cursor = result.latest_ledger + 1;
                     if new_cursor > cursor {
                         cursor = new_cursor;
                         crate::db::save_checkpoint(&db, STATE_KEY, cursor).await.ok();
                     }
+                    if shedder.observe(HealthSignal::RpcSuccess) {
+                        info!("indexer enrichment resumed after sustained healthy cycles");
+                    }
                 }
             }
             Err(e) => {
+                if shedder.observe(HealthSignal::RpcFailure) {
+                    warn!("rpc degradation crossed the shedding threshold; pausing indexer enrichment");
+                }
                 consecutive_failures += 1;
                 let delay = reconnect_delay_secs(consecutive_failures);
                 error!(
@@ -508,41 +744,79 @@ pub async fn run_worker(
 
 /// Commit a chunk/batch of events and the next checkpoint atomically inside a single database transaction.
 ///
+/// Events are keyed by canonical chain identity (`network`, ledger,
+/// transaction, operation, event position — see [`crate::event_identity`]),
+/// never by the provider-assigned opaque id, so duplicate deliveries and
+/// provider ordering differences collapse to one projection (#443). The
+/// returned [`CommitSummary`] carries the ledger-close metadata the caller
+/// needs to record projection lag (#444).
+///
+/// `enrichment_allowed` is the listener's load-shed decision (#445): the
+/// database projection, checkpoint, and queue bookkeeping below always run;
+/// only post-commit fan-out (WebSocket broadcast, Redis invalidation) is
+/// deferred when it is `false`.
+///
 /// If any event fails to write or if failure injection triggers before commit,
 /// the database transaction rolls back, leaving the checkpoint and indexed tables unchanged.
 ///
 /// External non-transactional side effects (Redis cache invalidation, WebSocket broadcast,
 /// and worker queue success tracking) are performed ONLY after durable commit.
+#[allow(clippy::too_many_arguments)]
 pub async fn commit_event_batch_atomic(
     db: &PgPool,
     redis: &RedisCache,
     event_bus: &crate::ws::EventBus,
+    network: &str,
     events: &[StellarEvent],
     next_checkpoint: u64,
     max_batch_size: usize,
     injector: &FailureInjector,
-) -> Result<(), String> {
+    enrichment_allowed: bool,
+    metrics: Option<&Metrics>,
+) -> Result<CommitSummary, String> {
     let mut tx = db.begin().await.map_err(|e| e.to_string())?;
 
     let mut parsed_predictions: Vec<crate::db::PredictionPlacedEvent> = Vec::new();
-    let mut pool_created_occurred = false;
     let mut referral_events: Vec<crate::db::ReferralPaidEvent> = Vec::new();
     let mut processed_jobs: Vec<Job> = Vec::new();
+    let mut summary = CommitSummary::default();
+    let mut seen_identities: HashSet<String> = HashSet::new();
 
     let queue = worker_job_queue();
 
-    for event in events {
+    for (ordinal, event) in events.iter().enumerate() {
         info!(
             id = %event.id,
             event_type = %event.event_type,
             ledger = event.ledger,
             contract_id = ?event.contract_id,
+            tx_hash = ?event.tx_hash,
             "stellar event"
         );
 
-        // Idempotent skip for duplicate deliveries of the same event id.
-        if queue.already_processed(&event.id) {
-            info!(id = %event.id, "skipping already-processed event");
+        // Canonical identity (#443): chain coordinates when the provider
+        // reports them, a namespaced provider-id fallback otherwise. The
+        // synthetic key only appears when nothing can be derived, and the
+        // event still flows through projection so it is never dropped.
+        let (identity_key, identity_is_fallback) = dedupe_key_for(network, event, ordinal);
+        if identity_is_fallback {
+            warn!(
+                id = %event.id,
+                ledger = event.ledger,
+                event_identity = "fallback",
+                "event identity fell back to provider coordinates; persistent fallbacks are schema drift"
+            );
+        }
+        if !seen_identities.insert(identity_key.clone()) {
+            summary.duplicate_deliveries += 1;
+            info!(identity = %identity_key, "dropping duplicate identity within one batch");
+            continue;
+        }
+
+        // Idempotent skip for redeliveries already projected by this process.
+        if queue.already_processed(&identity_key) {
+            info!(identity = %identity_key, "skipping already-processed event");
+            summary.duplicate_deliveries += 1;
             continue;
         }
 
@@ -557,8 +831,8 @@ pub async fn commit_event_batch_atomic(
         if event.event_type == "contract" {
             let kind = job_kind_from_topics(event.topics.as_ref());
             let job = Job {
-                id: event.id.clone(),
-                kind: kind.clone(),
+                id: identity_key.clone(),
+                kind,
                 payload: event
                     .data
                     .as_ref()
@@ -571,11 +845,12 @@ pub async fn commit_event_batch_atomic(
 
             if topic_matches("pool_created") {
                 apply_pool_created_event_tx(&mut tx, event).await?;
-                pool_created_occurred = true;
+                summary.pool_created = true;
                 processed_jobs.push(job);
             } else if topic_matches("prediction_placed") {
                 let pred = apply_prediction_placed_event_tx(&mut tx, event).await?;
                 parsed_predictions.push(pred);
+                summary.predictions += 1;
                 processed_jobs.push(job);
             } else if topic_matches("pool_resolved") {
                 apply_pool_resolved_event_tx(&mut tx, event).await?;
@@ -603,6 +878,14 @@ pub async fn commit_event_batch_atomic(
         }
     }
 
+    // Ledger-level projection metadata for the freshness gauges (#444).
+    summary.projected_ledger = events.iter().map(|e| e.ledger).max();
+    summary.ledger_close_unix = events
+        .iter()
+        .filter_map(|e| e.ledger_close_at.as_deref().and_then(parse_ledger_close_time))
+        .max();
+    summary.applied_events = processed_jobs.len() + referral_events.len();
+
     if !referral_events.is_empty() {
         crate::db::insert_referrals_bulk_tx(&mut tx, &referral_events, max_batch_size)
             .await
@@ -627,24 +910,42 @@ pub async fn commit_event_batch_atomic(
         return Err("injected failure after database commit".to_string());
     }
 
-    // Durable commit succeeded! Now perform non-transactional side effects:
-    if pool_created_occurred {
+    // Durable commit succeeded! Post-commit enrichment runs only when the
+    // listener is not shedding (#445); queue success bookkeeping always runs
+    // because projection idempotency depends on it.
+    let plan = load_shed::plan_enrichment_from_flag(
+        enrichment_allowed,
+        summary.predictions,
+        summary.pool_created,
+    );
+    if plan.invalidate_pool_cache {
         redis.invalidate_pools_cache().await;
     }
-    for ev in parsed_predictions {
-        event_bus.send(&serde_json::json!({
-            "type": "prediction_placed",
-            "pool_id": ev.pool_id,
-            "user_address": ev.user_address,
-            "outcome": ev.outcome,
-            "amount": ev.amount,
-        }));
+    if plan.broadcast_predictions {
+        for ev in parsed_predictions {
+            event_bus.send(&serde_json::json!({
+                "type": "prediction_placed",
+                "pool_id": ev.pool_id,
+                "user_address": ev.user_address,
+                "outcome": ev.outcome,
+                "amount": ev.amount,
+            }));
+        }
+    }
+    if let Some(metrics) = metrics {
+        for kind in load_shed::skipped_enrichment_kinds(
+            plan,
+            summary.predictions,
+            summary.pool_created,
+        ) {
+            metrics.record_indexer_enrichment_skipped(kind);
+        }
     }
     for job in processed_jobs {
         queue.record_success(&job);
     }
 
-    Ok(())
+    Ok(summary)
 }
 
 /// Process a batch of Stellar events, dispatching each to the atomic commit handler.
@@ -654,6 +955,7 @@ pub async fn process_event_batch(
     db: &PgPool,
     redis: &RedisCache,
     event_bus: &crate::ws::EventBus,
+    network: &str,
     events: &[StellarEvent],
     max_batch_size: usize,
 ) {
@@ -662,10 +964,13 @@ pub async fn process_event_batch(
         db,
         redis,
         event_bus,
+        network,
         events,
         next_checkpoint,
         max_batch_size,
         &FailureInjector::none(),
+        true,
+        None,
     )
     .await;
 }
@@ -688,6 +993,9 @@ pub async fn apply_pool_created_event_tx(
     let token =
         extract_string(data, "token").ok_or_else(|| "missing or invalid token".to_string())?;
     let category = extract_string(data, "category").unwrap_or_default();
+    // Governed taxonomy identifier (#382); absent events fall back to the
+    // unclassified bucket rather than failing projection.
+    let category_id = extract_string(data, "category_id").unwrap_or_default();
     let description = extract_string(data, "description")
         .or_else(|| extract_string(data, "metadata_url"))
         .unwrap_or_default();
@@ -698,6 +1006,7 @@ pub async fn apply_pool_created_event_tx(
         end_time,
         token,
         category,
+        category_id,
         description,
     };
 
@@ -897,6 +1206,9 @@ pub async fn handle_pool_created_event(
     let token =
         extract_string(data, "token").ok_or_else(|| "missing or invalid token".to_string())?;
     let category = extract_string(data, "category").unwrap_or_default();
+    // Governed taxonomy identifier (#382); absent events fall back to the
+    // unclassified bucket rather than failing projection.
+    let category_id = extract_string(data, "category_id").unwrap_or_default();
     // The on-chain event carries metadata_url; use it as the pool name/description.
     let description = extract_string(data, "description")
         .or_else(|| extract_string(data, "metadata_url"))
@@ -908,6 +1220,7 @@ pub async fn handle_pool_created_event(
         end_time,
         token,
         category,
+        category_id,
         description,
     };
 
@@ -1460,5 +1773,187 @@ mod tests {
         };
         let err = registry.verify().unwrap_err();
         assert!(err.contains("hash mismatch"), "unexpected error: {err}");
+    }
+
+    // ── canonical event identity (#443) ────────────────────────────────────
+
+    fn identity_event(
+        ledger: u64,
+        tx_hash: Option<&str>,
+        operation_index: Option<u32>,
+        event_index: Option<u32>,
+        provider_id: &str,
+    ) -> StellarEvent {
+        StellarEvent {
+            event_type: "contract".into(),
+            ledger,
+            contract_id: Some("C_PREDIFI".into()),
+            id: provider_id.into(),
+            topics: None,
+            data: None,
+            tx_hash: tx_hash.map(str::to_string),
+            operation_index,
+            event_index,
+            ledger_close_at: None,
+        }
+    }
+
+    #[test]
+    fn dedupe_batch_collapses_duplicate_identity_across_provider_ids() {
+        let delivery = vec![
+            identity_event(10, Some("0xABC"), Some(0), Some(0), "provider-1"),
+            // Redelivery: same chain coordinates, new opaque id, later position
+            // in the batch.
+            identity_event(10, Some("abc"), Some(0), Some(0), "provider-2"),
+            // A genuinely distinct event in the same transaction.
+            identity_event(10, Some("ABC"), Some(0), Some(1), "provider-3"),
+        ];
+
+        let (unique, duplicates) = dedupe_batch("testnet", &delivery);
+        assert_eq!(unique.len(), 2, "redelivered identity must project once");
+        assert_eq!(duplicates, 1);
+        // Delivery order is preserved for the surviving events.
+        assert_eq!(unique[0].id, "provider-1");
+        assert_eq!(unique[1].id, "provider-3");
+    }
+
+    #[test]
+    fn dedupe_batch_collapses_duplicate_provider_fallback_identities() {
+        // No transaction coordinates: both events fall back behind the
+        // provider namespace on the same ledger and provider id, so they are
+        // the same delivery and project once.
+        let delivery = vec![
+            identity_event(11, None, None, None, "opaque-7"),
+            identity_event(11, None, None, None, "opaque-7"),
+        ];
+        let (unique, duplicates) = dedupe_batch("testnet", &delivery);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(duplicates, 1);
+    }
+
+    #[test]
+    fn dedupe_batch_never_drops_unidentifiable_events() {
+        // Neither coordinates nor a usable provider id: dropping the event
+        // would lose chain data, so each delivery keeps a synthetic identity.
+        let delivery = vec![
+            identity_event(12, None, None, None, ""),
+            identity_event(12, None, None, None, ""),
+        ];
+        let (unique, duplicates) = dedupe_batch("testnet", &delivery);
+        assert_eq!(unique.len(), 2, "unidentifiable events must still project");
+        assert_eq!(duplicates, 0);
+    }
+
+    #[test]
+    fn dedupe_batch_keys_never_cross_networks() {
+        let delivery = vec![identity_event(13, Some("TX1"), Some(0), Some(0), "p1")];
+        let (testnet_unique, _) = dedupe_batch("testnet", &delivery);
+        let (public_unique, _) = dedupe_batch("public", &delivery);
+        assert_eq!(testnet_unique.len(), 1);
+        assert_eq!(public_unique.len(), 1);
+        // The same coordinates on two networks are two events; the canonical
+        // keys must differ so neither projection suppresses the other.
+        let key = |network: &str| {
+            event_identity_for(network, &delivery[0])
+                .expect("identity must derive")
+                .key
+        };
+        assert_ne!(key("testnet"), key("public"));
+    }
+
+    #[test]
+    fn rpc_event_identity_fields_deserialize_from_provider_shapes() {
+        let json = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "events": [
+                    {
+                        "type": "contract",
+                        "ledger": 77,
+                        "contractId": "CABC123",
+                        "id": "evt-77",
+                        "txHash": "0xABCDEF",
+                        "operationIndex": 2,
+                        "eventIndex": 4,
+                        "ledgerCloseAt": "2025-01-02T03:04:05Z"
+                    },
+                    {
+                        "type": "contract",
+                        "ledger": 78,
+                        "contractId": "CABC123",
+                        "id": "evt-78",
+                        "transactionId": "abcdef",
+                        "operation": 0,
+                        "position": 1,
+                        "ledgerCloseTime": "2025-01-02T03:04:10Z"
+                    }
+                ],
+                "latestLedger": 78
+            }
+        }"#;
+
+        let resp: RpcResponse = serde_json::from_str(json).unwrap();
+        let result = resp.result.unwrap();
+        assert_eq!(result.events.len(), 2);
+
+        let first = &result.events[0];
+        assert_eq!(first.tx_hash.as_deref(), Some("0xABCDEF"));
+        assert_eq!(first.operation_index, Some(2));
+        assert_eq!(first.event_index, Some(4));
+        assert!(parse_ledger_close_time(first.ledger_close_at.as_deref().unwrap()).is_some());
+
+        // A provider using alternative field names must land in the same
+        // fields, so identity stays provider-independent.
+        let second = &result.events[1];
+        assert_eq!(second.tx_hash.as_deref(), Some("abcdef"));
+        assert_eq!(second.operation_index, Some(0));
+        assert_eq!(second.event_index, Some(1));
+        assert!(parse_ledger_close_time(second.ledger_close_at.as_deref().unwrap()).is_some());
+
+        // Missing identity fields deserialize to None (legacy shapes keep
+        // working through the provider-id fallback).
+        let legacy = r#"{
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "events": [ { "type": "system", "ledger": 5, "id": "x" } ],
+                        "latestLedger": 5 }
+        }"#;
+        let legacy: RpcResponse = serde_json::from_str(legacy).unwrap();
+        let legacy_event = &legacy.result.unwrap().events[0];
+        assert!(legacy_event.tx_hash.is_none());
+        assert!(legacy_event.operation_index.is_none());
+        assert!(legacy_event.event_index.is_none());
+        assert!(legacy_event.ledger_close_at.is_none());
+    }
+
+    // ── projection lag (#444) ──────────────────────────────────────────────
+
+    #[test]
+    fn ledger_close_time_parses_rfc3339_and_rejects_garbage() {
+        assert_eq!(
+            parse_ledger_close_time("2025-01-02T03:04:05Z"),
+            Some(parse_ledger_close_time("2025-01-02T03:04:05Z").unwrap())
+        );
+        assert!(parse_ledger_close_time("2025-01-02T03:04:05Z").is_some());
+        // Whitespace around the stamp must not defeat parsing.
+        assert!(parse_ledger_close_time("  2025-01-02T03:04:05Z  ").is_some());
+        assert_eq!(parse_ledger_close_time("not-a-time"), None);
+        assert_eq!(parse_ledger_close_time(""), None);
+    }
+
+    #[test]
+    fn projection_lag_seconds_measures_and_saturates() {
+        assert_eq!(projection_lag_seconds(1_000, 990), 10.0);
+        assert_eq!(projection_lag_seconds(1_000, 1_000), 0.0);
+        // Clock skew putting "now" before the close time reads as zero lag,
+        // never negative freshness.
+        assert_eq!(projection_lag_seconds(990, 1_000), 0.0);
+    }
+
+    #[test]
+    fn projection_lag_ledgers_measures_and_saturates() {
+        assert_eq!(projection_lag_ledgers(120, 100), 20);
+        assert_eq!(projection_lag_ledgers(100, 100), 0);
+        assert_eq!(projection_lag_ledgers(90, 100), 0);
     }
 }

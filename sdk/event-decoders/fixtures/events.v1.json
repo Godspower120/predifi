@@ -1,0 +1,523 @@
+{
+  "schemaVersion": 1,
+  "release": "contracts-v0.1.0",
+  "notes": "Shared fixtures consumed by both the Rust and TypeScript decoder test suites. `expect.ok` is either the literal decoded object or the string \"data\", meaning the decoded output must equal `data` exactly (canonical round-trip).",
+  "cases": [
+    {
+      "name": "init/canonical",
+      "topic": "init",
+      "schemaVersion": 1,
+      "data": {
+        "access_control": "GACCESSD7GZCBYUB6PHDQZKSL5V4J2Y75ARRXD635FAAK5QDT4P7DGAD",
+        "treasury": "GTREASE3E5QHLNUHSZUX2AXRF7ZVTAAP7GF6T5YPRXRAP4YHG3QKKOIJ",
+        "fee_bps": 250,
+        "resolution_delay": "86400",
+        "min_pool_duration": "3600"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "pool_created/canonical",
+      "topic": "pool_created",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "creator": "GCREATORWUKLNX6K57HULYRO5TXHO7O6GBA3GMZ4UF5FRUX5AKFECBED",
+        "end_time": "1767225600",
+        "token": "GTOKEN2MD6TZBYIRRA7P2GFCKXTYNXLP4VTI3BJXE73E46XMVPVLCSMV",
+        "options_count": 2,
+        "metadata_url": "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/market.json",
+        "initial_liquidity": "5000000000",
+        "category": "Sports",
+        "required_resolutions": 1,
+        "max_total_stake": "100000000000",
+        "min_total_stake": "10000000",
+        "outcome_descriptions": [
+          "Home win",
+          "Away win"
+        ]
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "initial_liquidity_provided/canonical",
+      "topic": "initial_liquidity_provided",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "creator": "GCREATORWUKLNX6K57HULYRO5TXHO7O6GBA3GMZ4UF5FRUX5AKFECBED",
+        "amount": "5000000000"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "pool_ready/canonical",
+      "topic": "pool_ready",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "timestamp": "1767225600"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "pool_canceled/canonical",
+      "topic": "pool_canceled",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "caller": "GOPER4AERY6KMHM7H7KNOT6F3GBNNN5TJ5G573KPXLSO4RJTCP7BXVY2",
+        "reason": "oracle unavailable",
+        "operator": "GOPER4AERY6KMHM7H7KNOT6F3GBNNN5TJ5G573KPXLSO4RJTCP7BXVY2"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "prediction_placed/canonical",
+      "topic": "prediction_placed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": "25000000",
+        "outcome": 1
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "high_value_prediction/canonical",
+      "topic": "high_value_prediction",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": "9000000000",
+        "outcome": 0,
+        "threshold": "5000000000"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "pool_resolved/canonical",
+      "topic": "pool_resolved",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "operator": "GOPER4AERY6KMHM7H7KNOT6F3GBNNN5TJ5G573KPXLSO4RJTCP7BXVY2",
+        "outcome": 1
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "oracle_resolved/canonical",
+      "topic": "oracle_resolved",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "oracle": "GORACLEBCCMJQQJU4TIR4Y25NCRJHQKBBRKWWRWCQWSEQYIYI7LYWSTM",
+        "outcome": 1,
+        "proof": "0x9f2c"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "winnings_claimed/canonical",
+      "topic": "winnings_claimed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": "125000000"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "refund_claimed/canonical",
+      "topic": "refund_claimed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": "25000000"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "referral_paid/canonical",
+      "topic": "referral_paid",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "referrer": "GREFHHUAQISAV3D4ECOJL2HYWMR346CUXDBRFPRATSWOIK4PZIAED7IZ",
+        "referred_user": "GREFDROMMZJ7W3OQZO74EDQNLSM47RE3FHRW5XRHKS5VUKMABAW5DADV",
+        "amount": "1250000"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "treasury_withdrawn/canonical",
+      "topic": "treasury_withdrawn",
+      "schemaVersion": 1,
+      "data": {
+        "admin": "GADMINXRBFDXBDZFKVXDM2I3VPUTO5QP5N4JICT6627A6N6ASBVBKF4M",
+        "token": "GTOKEN2MD6TZBYIRRA7P2GFCKXTYNXLP4VTI3BJXE73E46XMVPVLCSMV",
+        "amount": "1000000000",
+        "recipient": "GRECIP6WIFTA2MGQQTV4F5UYJUPAWMRGVWZAQ4RAOKWEXWWPYRWY4UHE",
+        "remaining_balance": "4000000000",
+        "timestamp": "1767225600"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "stake_limits_updated/canonical",
+      "topic": "stake_limits_updated",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "operator": "GOPER4AERY6KMHM7H7KNOT6F3GBNNN5TJ5G573KPXLSO4RJTCP7BXVY2",
+        "min_stake": "10000000",
+        "max_stake": "500000000"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "outcome_stakes_updated/canonical",
+      "topic": "outcome_stakes_updated",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "options_count": 3,
+        "total_stake": "75000000"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "oracle_init/canonical",
+      "topic": "oracle_init",
+      "schemaVersion": 1,
+      "data": {
+        "admin": "GADMINXRBFDXBDZFKVXDM2I3VPUTO5QP5N4JICT6627A6N6ASBVBKF4M",
+        "pyth_contract": "GPYTHGANY7LDTRQLXYHXBGIVIJDHS4DP5PKZV5EGJWTM345YUPN35FLW",
+        "max_price_age": "300",
+        "min_confidence_ratio": 8000
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "price_feed_updated/canonical",
+      "topic": "price_feed_updated",
+      "schemaVersion": 1,
+      "data": {
+        "oracle": "GORACLEBCCMJQQJU4TIR4Y25NCRJHQKBBRKWWRWCQWSEQYIYI7LYWSTM",
+        "feed_pair": "XLM/USD",
+        "price": "123456789",
+        "confidence": "987654",
+        "timestamp": "1767225600",
+        "expires_at": "1767225900"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "price_condition_set/canonical",
+      "topic": "price_condition_set",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "feed_pair": "XLM/USD",
+        "target_price": "150000000",
+        "operator": 0,
+        "tolerance_bps": 50
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "price_resolved/canonical",
+      "topic": "price_resolved",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "feed_pair": "XLM/USD",
+        "current_price": "149000000",
+        "target_price": "150000000",
+        "outcome": 0
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "resolution_conflict/canonical",
+      "topic": "resolution_conflict",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "oracle": "GORACLEBCCMJQQJU4TIR4Y25NCRJHQKBBRKWWRWCQWSEQYIYI7LYWSTM",
+        "outcome": 2,
+        "existing_outcome": 1
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "pool_resolved/unknown-field-ignored",
+      "topic": "pool_resolved",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "operator": "GOPER4AERY6KMHM7H7KNOT6F3GBNNN5TJ5G573KPXLSO4RJTCP7BXVY2",
+        "outcome": 1,
+        "unexpected_note": "added in a later release",
+        "trace_id": "abc"
+      },
+      "expect": {
+        "ok": {
+          "pool_id": "42",
+          "operator": "GOPER4AERY6KMHM7H7KNOT6F3GBNNN5TJ5G573KPXLSO4RJTCP7BXVY2",
+          "outcome": 1
+        }
+      }
+    },
+    {
+      "name": "prediction_placed/numeric-integers",
+      "topic": "prediction_placed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": 7,
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": 5000,
+        "outcome": 1
+      },
+      "expect": {
+        "ok": {
+          "pool_id": "7",
+          "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+          "amount": "5000",
+          "outcome": 1
+        }
+      }
+    },
+    {
+      "name": "winnings_claimed/i128-max",
+      "topic": "winnings_claimed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": "170141183460469231731687303715884105727"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "pool_ready/u64-max-and-zero",
+      "topic": "pool_ready",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "18446744073709551615",
+        "timestamp": "0"
+      },
+      "expect": {
+        "ok": "data"
+      }
+    },
+    {
+      "name": "pool_resolved/missing-field",
+      "topic": "pool_resolved",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "outcome": 1
+      },
+      "expect": {
+        "error": "missing_field",
+        "field": "operator"
+      }
+    },
+    {
+      "name": "prediction_placed/fractional-amount",
+      "topic": "prediction_placed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": 1.5,
+        "outcome": 1
+      },
+      "expect": {
+        "error": "invalid_value",
+        "field": "amount"
+      }
+    },
+    {
+      "name": "prediction_placed/address-is-number",
+      "topic": "prediction_placed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": 42,
+        "amount": "1",
+        "outcome": 1
+      },
+      "expect": {
+        "error": "invalid_type",
+        "field": "user"
+      }
+    },
+    {
+      "name": "prediction_placed/u32-overflow",
+      "topic": "prediction_placed",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "user": "GUSERXY5LPZ7VMZIOVO6QGF2PHKC3BHVVBWHGVG6267NJD6IAGMHMFY3",
+        "amount": "1",
+        "outcome": 4294967296
+      },
+      "expect": {
+        "error": "invalid_value",
+        "field": "outcome"
+      }
+    },
+    {
+      "name": "pool_ready/negative-u64",
+      "topic": "pool_ready",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": -1,
+        "timestamp": "0"
+      },
+      "expect": {
+        "error": "invalid_value",
+        "field": "pool_id"
+      }
+    },
+    {
+      "name": "pool_ready/leading-zero-u64",
+      "topic": "pool_ready",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "007",
+        "timestamp": "0"
+      },
+      "expect": {
+        "error": "invalid_value",
+        "field": "pool_id"
+      }
+    },
+    {
+      "name": "init/unsupported-version",
+      "topic": "init",
+      "schemaVersion": 2,
+      "data": {
+        "access_control": "GACCESSD7GZCBYUB6PHDQZKSL5V4J2Y75ARRXD635FAAK5QDT4P7DGAD",
+        "treasury": "GTREASE3E5QHLNUHSZUX2AXRF7ZVTAAP7GF6T5YPRXRAP4YHG3QKKOIJ",
+        "fee_bps": 250,
+        "resolution_delay": "86400",
+        "min_pool_duration": "3600"
+      },
+      "expect": {
+        "error": "unsupported_schema_version"
+      }
+    },
+    {
+      "name": "init/unsupported-version-zero",
+      "topic": "init",
+      "schemaVersion": 0,
+      "data": {
+        "access_control": "GACCESSD7GZCBYUB6PHDQZKSL5V4J2Y75ARRXD635FAAK5QDT4P7DGAD",
+        "treasury": "GTREASE3E5QHLNUHSZUX2AXRF7ZVTAAP7GF6T5YPRXRAP4YHG3QKKOIJ",
+        "fee_bps": 250,
+        "resolution_delay": "86400",
+        "min_pool_duration": "3600"
+      },
+      "expect": {
+        "error": "unsupported_schema_version"
+      }
+    },
+    {
+      "name": "pool_voided/unknown-topic",
+      "topic": "pool_voided",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42"
+      },
+      "expect": {
+        "error": "unknown_topic"
+      }
+    },
+    {
+      "name": "pool_resolved/non-object-data",
+      "topic": "pool_resolved",
+      "schemaVersion": 1,
+      "data": [],
+      "expect": {
+        "error": "invalid_type",
+        "field": "$"
+      }
+    },
+    {
+      "name": "pool_created/array-element-type",
+      "topic": "pool_created",
+      "schemaVersion": 1,
+      "data": {
+        "pool_id": "42",
+        "creator": "GCREATORWUKLNX6K57HULYRO5TXHO7O6GBA3GMZ4UF5FRUX5AKFECBED",
+        "end_time": "1",
+        "token": "GTOKEN2MD6TZBYIRRA7P2GFCKXTYNXLP4VTI3BJXE73E46XMVPVLCSMV",
+        "options_count": 2,
+        "metadata_url": "x",
+        "initial_liquidity": "1",
+        "category": "Tech",
+        "required_resolutions": 1,
+        "max_total_stake": "1",
+        "min_total_stake": "0",
+        "outcome_descriptions": [
+          "ok",
+          1
+        ]
+      },
+      "expect": {
+        "error": "invalid_type",
+        "field": "outcome_descriptions"
+      }
+    }
+  ]
+}

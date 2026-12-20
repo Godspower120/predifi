@@ -39,9 +39,9 @@ function isManifest(value: unknown): value is DeploymentManifest {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   return (
-    typeof v.version === "number" &&
-    typeof v.network === "string" &&
-    typeof v.contractId === "string" &&
+    v.version === 1 &&
+    typeof v.network === "string" && v.network.trim().length > 0 &&
+    typeof v.contractId === "string" && v.contractId.trim().length > 0 &&
     typeof v.deployedAt === "string"
   );
 }
@@ -74,6 +74,10 @@ export async function verifyContractIdentity(): Promise<ContractIdentityDiagnost
     process.env.NEXT_PUBLIC_CONTRACT_ID ?? null;
   const configuredNetwork =
     process.env.NEXT_PUBLIC_STELLAR_NETWORK ?? "TESTNET";
+
+  if (!configuredContractId?.trim()) {
+    return manifestDiagnostic("UNAVAILABLE", "The contract ID is not configured. Contract identity is unverified.");
+  }
 
   let manifest: DeploymentManifest;
   try {
@@ -109,11 +113,12 @@ export async function verifyContractIdentity(): Promise<ContractIdentityDiagnost
   const deployedAt = Date.parse(manifest.deployedAt);
   if (
     !Number.isFinite(deployedAt) ||
+    deployedAt > Date.now() ||
     Date.now() - deployedAt > MANIFEST_MAX_AGE_SECONDS * 1_000
   ) {
     return manifestDiagnostic(
       "STALE_MANIFEST",
-      "The deployment manifest is older than 24 hours. Re-deploy or update the manifest before submitting transactions.",
+      "The deployment manifest timestamp is invalid or outside the last 24 hours. Verify the deployment and refresh the manifest before submitting transactions.",
       {
         expectedContractId: manifest.contractId,
         actualContractId: configuredContractId,
@@ -142,8 +147,12 @@ export async function verifyContractIdentity(): Promise<ContractIdentityDiagnost
   }
 
   // Network mismatch.
-  const normalizedConfigured = configuredNetwork.toUpperCase().replace(/\s+/g, "");
-  const normalizedManifest = manifest.network.toUpperCase().replace(/\s+/g, "");
+  const normalize = (network: string) => {
+    const value = network.trim().toUpperCase();
+    return value === "MAINNET" ? "PUBLIC" : value;
+  };
+  const normalizedConfigured = normalize(configuredNetwork);
+  const normalizedManifest = normalize(manifest.network);
   if (normalizedConfigured !== normalizedManifest) {
     return manifestDiagnostic(
       "MISMATCH",

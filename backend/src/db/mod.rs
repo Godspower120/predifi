@@ -14,7 +14,7 @@ pub mod checkpoints;
 pub mod event_projection;
 
 mod pools;
-mod predictions;
+pub mod predictions;
 mod referrals;
 pub mod market_history;
 pub mod market_history_archive;
@@ -79,6 +79,7 @@ pub use predictions::{
     // Types
     LeaderboardEntry,
     MarketPredictionRow,
+    PortfolioPositionRow,
     PredictionHistoryRow,
     PredictionPlacedEvent,
     ProtocolStats,
@@ -87,6 +88,7 @@ pub use predictions::{
     UserWinnings,
     // Prediction queries
     count_market_predictions,
+    count_portfolio_positions,
     explain_leaderboard_plan,
     get_leaderboard_extended,
     get_market_predictions,
@@ -97,6 +99,7 @@ pub use predictions::{
     get_users_by_winnings,
     insert_prediction_from_event,
     insert_prediction_from_event_with_pool,
+    list_portfolio_positions,
 };
 
 pub use referrals::{

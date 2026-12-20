@@ -5,10 +5,13 @@ prediction tables in sync with the chain, and runs follow-up jobs. Jobs retry
 with backoff; a job that exhausts its retries moves to the dead-letter queue
 (DLQ). See `backend/src/worker/queue.rs`.
 
-> **Known gap:** `app_worker_queue_depth` and `app_worker_dlq_depth` are only
-> updated if `Metrics::record_worker_queue_depth` is called from the worker
-> loop. Until that is wired in, these alerts read 0. Check the worker's
-> `/health` output (`WorkerHealth`) directly when in doubt.
+`app_worker_queue_depth` and `app_worker_dlq_depth` are refreshed from the
+listener's shared queue every poll cycle, so they are safe to alert on. The
+direct freshness gauges (`app_indexer_last_indexed_ledger`,
+`app_indexer_last_indexed_ledger_close_time_seconds`,
+`app_indexer_projection_lag_ledgers`) measure ledger-close-to-projection lag
+and drive the `indexer-freshness` SLO (see
+[`docs/observability/slos.md`](../observability/slos.md)).
 
 ---
 
@@ -97,6 +100,104 @@ replaying and escalate.
 **Escalation:** Not understood within 30 minutes → secondary backend-oncall.
 Any sign the contract emitted unexpected events → contract-oncall and
 `@Web3Novalabs/maintainers` immediately.
+
+---
+
+## IndexerProjectionLag
+
+**Owner:** backend-oncall · **Severity:** warning
+
+**User impact:** Ledgers are closing faster than the backend projects them.
+New pools, stakes, and resolutions show up late; the chain itself is correct.
+
+**Dashboards & queries:**
+- Seconds behind: `time() - max(app_indexer_last_indexed_ledger_close_time_seconds)`
+- Ledgers behind: `max(app_indexer_projection_lag_ledgers)`
+- Last projected ledger: `max(app_indexer_last_indexed_ledger)`
+- Cause-level backlog: `app_worker_queue_depth`, `app_worker_dlq_depth`
+
+**Diagnosis:**
+1. If the close-time series disappears while the process is up, the RPC
+   provider stopped returning ledger close times for the polled batches;
+   `SloIndicatorDataMissing` also fires. Compare
+   `app_indexer_last_indexed_ledger` against the network head to confirm the
+   projection is still advancing.
+2. Growing ledger lag with a stable backlog usually means RPC polling is
+   slow or throttled — follow [WorkerQueueBacklog](#workerqueuebacklog).
+3. Growing ledger lag with commit errors in the logs (`failed to commit event
+   batch atomically`) means database degradation — follow
+   [database.md](database.md) and the
+   [load shedding](#indexer-load-shedding) notes below.
+
+**Safe mitigation:** As in the underlying cause-level runbook. The freshness
+gauge is never reset manually; it is written only from RPC-provided ledger
+close times after a durable commit, so a restart re-baselines it automatically
+on the first committed batch.
+
+**Verification:** `time() - max(app_indexer_last_indexed_ledger_close_time_seconds)`
+returns below 30 and `app_indexer_projection_lag_ledgers` trends toward zero.
+
+**Rollback:** As in the cause-level runbook you followed.
+
+**Escalation:** Lag still growing after one business hour, or
+`IndexerFreshnessFastBurn` fires → secondary backend-oncall.
+
+---
+
+## Indexer load shedding
+
+When the listener's dependencies degrade, the indexer pauses *nonessential
+enrichment* before live projection integrity is threatened, and resumes it only
+after a hysteresis window of clean cycles.
+
+**What is essential (never shed):** the database projection of on-chain events,
+the checkpoint/cursor write in the same transaction, and queue idempotency
+bookkeeping. Shedding these would drop events, so they always run.
+
+**What is shed (nonessential enrichment):** post-commit fan-out whose absence
+is user-visible only as a short delay — WebSocket `prediction_placed`
+broadcasts and Redis pool-cache invalidation. The market-cache TTL bounds
+staleness if an invalidation is skipped, and clients refresh on reconnect, so
+no data is lost.
+
+**Trigger and recovery:** shedding activates after 3 consecutive degraded
+cycles (an RPC fetch failure or a failed batch commit each count as one
+degraded cycle, so RPC and database degradation are both covered) and lifts
+after 5 consecutive fully successful cycles. The asymmetry is deliberate:
+recovery requires sustained health, so a flapping dependency does not toggle
+enrichment on and off.
+
+**No event loss:** the ledger cursor only advances after the projection
+transaction commits; an enrichment that was skipped is never recorded as
+processed-before-projected. Replayed batches are deduplicated by canonical
+event identity (see the next section), so a later pass reapplies anything that
+was projected and replays any fan-out that was skipped.
+
+**Metrics:** `app_indexer_load_shed_active` (1 while enrichment is paused),
+`app_indexer_enrichment_skipped_total{kind}` (`ws_broadcast`, `cache_invalidate`).
+If shedding stays active for more than 30 minutes while the lag gauges are
+healthy, the thresholds are too tight for the deployment's normal jitter —
+file a tuning change rather than disabling shedding.
+
+---
+
+## Canonical event identity
+
+Every event the listener processes is keyed by a canonical identity derived
+from chain coordinates, not from a provider-assigned opaque id:
+`<network>:<ledger>:<tx_hash>:<operation_index>:<event_index>`. Transaction
+hashes are normalized (leading `0x` stripped, lowercased) before hashing into
+the key, so two providers that format the hash differently still produce the
+same identity, and providers that return the same batch in a different order
+project exactly once. Duplicated deliveries of the same event — within a batch
+or across restarts — collapse to a single projection.
+
+If a provider omits the transaction/operation/event-position coordinates for
+an event, the listener falls back to a `provider:`-prefixed key built from that
+provider's event id and network. The fallback is namespaced so it can never
+collide with a canonical key, and the event is logged with
+`event_identity=fallback`; sustained fallbacks mean the provider response shape
+changed and should be treated as a schema-drift bug, not ignored.
 
 ---
 

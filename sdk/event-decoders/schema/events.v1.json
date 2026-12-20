@@ -1,0 +1,237 @@
+{
+  "schemaVersion": 1,
+  "release": "contracts-v0.1.0",
+  "source": "contract/contracts/predifi-contract/src/events.rs",
+  "notes": "Release-pinned contract event schema. Topic names and field names mirror the on-chain #[contractevent] definitions. u64 and i128 values are canonically encoded as decimal strings so that decoders in every language produce byte-identical output.",
+  "events": [
+    {
+      "name": "Init",
+      "topic": "init",
+      "description": "Emitted when the contract is initialized.",
+      "fields": [
+        { "name": "access_control", "type": "address" },
+        { "name": "treasury", "type": "address" },
+        { "name": "fee_bps", "type": "u32" },
+        { "name": "resolution_delay", "type": "u64" },
+        { "name": "min_pool_duration", "type": "u64" }
+      ]
+    },
+    {
+      "name": "PoolCreated",
+      "topic": "pool_created",
+      "description": "Emitted when a prediction pool is created.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "creator", "type": "address" },
+        { "name": "end_time", "type": "u64" },
+        { "name": "token", "type": "address" },
+        { "name": "options_count", "type": "u32" },
+        { "name": "metadata_url", "type": "string" },
+        { "name": "initial_liquidity", "type": "i128" },
+        { "name": "category", "type": "symbol" },
+        { "name": "required_resolutions", "type": "u32" },
+        { "name": "max_total_stake", "type": "i128" },
+        { "name": "min_total_stake", "type": "i128" },
+        { "name": "outcome_descriptions", "type": "string[]" }
+      ]
+    },
+    {
+      "name": "InitialLiquidityProvided",
+      "topic": "initial_liquidity_provided",
+      "description": "Emitted when a creator deposits initial liquidity.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "creator", "type": "address" },
+        { "name": "amount", "type": "i128" }
+      ]
+    },
+    {
+      "name": "PoolReadyForResolution",
+      "topic": "pool_ready",
+      "description": "Emitted when a pool becomes resolvable.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "timestamp", "type": "u64" }
+      ]
+    },
+    {
+      "name": "PoolCanceled",
+      "topic": "pool_canceled",
+      "description": "Emitted when an operator cancels a pool.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "caller", "type": "address" },
+        { "name": "reason", "type": "string" },
+        { "name": "operator", "type": "address" }
+      ]
+    },
+    {
+      "name": "PredictionPlaced",
+      "topic": "prediction_placed",
+      "description": "Emitted when a user stakes on an outcome.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "user", "type": "address" },
+        { "name": "amount", "type": "i128" },
+        { "name": "outcome", "type": "u32" }
+      ]
+    },
+    {
+      "name": "HighValuePrediction",
+      "topic": "high_value_prediction",
+      "description": "Monitoring event for predictions above the alert threshold.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "user", "type": "address" },
+        { "name": "amount", "type": "i128" },
+        { "name": "outcome", "type": "u32" },
+        { "name": "threshold", "type": "i128" }
+      ]
+    },
+    {
+      "name": "PoolResolved",
+      "topic": "pool_resolved",
+      "description": "Emitted when an operator resolves a pool.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "operator", "type": "address" },
+        { "name": "outcome", "type": "u32" }
+      ]
+    },
+    {
+      "name": "OracleResolved",
+      "topic": "oracle_resolved",
+      "description": "Emitted when an oracle resolves a pool.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "oracle", "type": "address" },
+        { "name": "outcome", "type": "u32" },
+        { "name": "proof", "type": "string" }
+      ]
+    },
+    {
+      "name": "WinningsClaimed",
+      "topic": "winnings_claimed",
+      "description": "Emitted when a winner claims their payout.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "user", "type": "address" },
+        { "name": "amount", "type": "i128" }
+      ]
+    },
+    {
+      "name": "RefundClaimed",
+      "topic": "refund_claimed",
+      "description": "Emitted when a participant claims a refund from a canceled pool.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "user", "type": "address" },
+        { "name": "amount", "type": "i128" }
+      ]
+    },
+    {
+      "name": "ReferralPaid",
+      "topic": "referral_paid",
+      "description": "Emitted when a referrer is paid for a referred user's stake.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "referrer", "type": "address" },
+        { "name": "referred_user", "type": "address" },
+        { "name": "amount", "type": "i128" }
+      ]
+    },
+    {
+      "name": "TreasuryWithdrawn",
+      "topic": "treasury_withdrawn",
+      "description": "Emitted when an administrator withdraws treasury funds.",
+      "fields": [
+        { "name": "admin", "type": "address" },
+        { "name": "token", "type": "address" },
+        { "name": "amount", "type": "i128" },
+        { "name": "recipient", "type": "address" },
+        { "name": "remaining_balance", "type": "i128" },
+        { "name": "timestamp", "type": "u64" }
+      ]
+    },
+    {
+      "name": "StakeLimitsUpdated",
+      "topic": "stake_limits_updated",
+      "description": "Emitted when a pool's stake limits change.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "operator", "type": "address" },
+        { "name": "min_stake", "type": "i128" },
+        { "name": "max_stake", "type": "i128" }
+      ]
+    },
+    {
+      "name": "OutcomeStakesUpdated",
+      "topic": "outcome_stakes_updated",
+      "description": "Emitted when outcome stake totals change.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "options_count", "type": "u32" },
+        { "name": "total_stake", "type": "i128" }
+      ]
+    },
+    {
+      "name": "OracleInit",
+      "topic": "oracle_init",
+      "description": "Emitted when the oracle integration is configured.",
+      "fields": [
+        { "name": "admin", "type": "address" },
+        { "name": "pyth_contract", "type": "address" },
+        { "name": "max_price_age", "type": "u64" },
+        { "name": "min_confidence_ratio", "type": "u32" }
+      ]
+    },
+    {
+      "name": "PriceFeedUpdated",
+      "topic": "price_feed_updated",
+      "description": "Emitted when an oracle price feed is updated.",
+      "fields": [
+        { "name": "oracle", "type": "address" },
+        { "name": "feed_pair", "type": "symbol" },
+        { "name": "price", "type": "i128" },
+        { "name": "confidence", "type": "i128" },
+        { "name": "timestamp", "type": "u64" },
+        { "name": "expires_at", "type": "u64" }
+      ]
+    },
+    {
+      "name": "PriceConditionSet",
+      "topic": "price_condition_set",
+      "description": "Emitted when a price-based resolution condition is configured.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "feed_pair", "type": "symbol" },
+        { "name": "target_price", "type": "i128" },
+        { "name": "operator", "type": "u32" },
+        { "name": "tolerance_bps", "type": "u32" }
+      ]
+    },
+    {
+      "name": "PriceResolved",
+      "topic": "price_resolved",
+      "description": "Emitted when a pool is resolved from a price feed.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "feed_pair", "type": "symbol" },
+        { "name": "current_price", "type": "i128" },
+        { "name": "target_price", "type": "i128" },
+        { "name": "outcome", "type": "u32" }
+      ]
+    },
+    {
+      "name": "ResolutionConflict",
+      "topic": "resolution_conflict",
+      "description": "Emitted when an oracle reports an outcome that conflicts with an existing one.",
+      "fields": [
+        { "name": "pool_id", "type": "u64" },
+        { "name": "oracle", "type": "address" },
+        { "name": "outcome", "type": "u32" },
+        { "name": "existing_outcome", "type": "u32" }
+      ]
+    }
+  ]
+}

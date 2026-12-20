@@ -607,7 +607,28 @@ Any intentional schema change must update this document, the golden constants, a
 
 ---
 
-## 8. Version history
+## 8. Cross-language decoders
+
+`EVENT_SCHEMA_VERSION` is pinned in code for both official decoder
+implementations, generated from one schema and verified against one fixture
+file:
+
+| Implementation | Location | Entry point |
+| --- | --- | --- |
+| Rust | `sdk/event-decoders/rust` | `predifi_event_decoders::decode_event` |
+| TypeScript | `sdk/event-decoders/typescript` | `decodeEvent` / `decodeRpcEvent` |
+
+Both reject any schema version other than the pinned one, ignore unknown
+fields, and normalise `u64`/`i128` to decimal strings so the two languages
+produce identical output. The shared fixtures in
+`sdk/event-decoders/fixtures/events.v1.json` are executed by both test suites,
+and CI (`.github/workflows/event-decoders.yml`) fails if the generated decoders
+are stale or if either implementation disagrees with the fixtures. See
+`sdk/event-decoders/README.md` for usage and the process for adding an event.
+
+---
+
+## 9. Version history
 
 | Schema version | Contract version | Notes |
 | --- | --- | --- |

@@ -29,8 +29,10 @@ export interface WalletError {
 /** Expected Stellar network for PrediFi (override via env). */
 export type StellarNetwork = "TESTNET" | "PUBLIC" | "FUTURENET";
 
+const configuredStellarNetwork =
+  (process.env.NEXT_PUBLIC_STELLAR_NETWORK ?? "TESTNET").trim().toUpperCase();
 export const REQUIRED_STELLAR_NETWORK: StellarNetwork =
-  (process.env.NEXT_PUBLIC_STELLAR_NETWORK as StellarNetwork) || "TESTNET";
+  (configuredStellarNetwork === "MAINNET" ? "PUBLIC" : configuredStellarNetwork) as StellarNetwork;
 
 export const STELLAR_NETWORK_LABELS: Record<StellarNetwork, string> = {
   TESTNET: "Stellar Testnet",
@@ -287,7 +289,7 @@ export function checkNetworkMatch(
     PUBLIC: ["PUBLIC", "MAINNET", "PUBLICNETWORK", "STELLARPUBLIC"],
     FUTURENET: ["FUTURENET", "FUTURENETNETWORK"],
   };
-  const ok = aliases[required].some((a) => normalized.includes(a));
+  const ok = (aliases[required] ?? []).some((a) => normalized.includes(a));
   if (!ok) {
     return makeWalletError("NETWORK_MISMATCH", { walletNetwork, required });
   }

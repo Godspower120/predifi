@@ -4,6 +4,19 @@ on:
   schedule:
     - cron: "0 5 1 * *"
   workflow_dispatch:
+    inputs:
+      exercise_regional_recovery:
+        description: "Run controlled regional recovery exercise (non-destructive)"
+        type: boolean
+        default: false
+      rto_target_seconds:
+        description: "Approved RTO objective in seconds"
+        type: string
+        default: "14400"
+      rpo_target_seconds:
+        description: "Approved RPO objective in seconds"
+        type: string
+        default: "3600"
 
 permissions:
   contents: read
@@ -26,8 +39,9 @@ jobs:
       DRILL_VPC_SECURITY_GROUP_ID: ${{ vars.DR_SECURITY_GROUP_ID }}
       DRILL_DB_INSTANCE_CLASS: ${{ vars.DR_DB_INSTANCE_CLASS }}
       DRILL_DB_NAME: ${{ vars.DR_DB_NAME }}
-      RPO_TARGET_SECONDS: "3600"
-      RTO_TARGET_SECONDS: "14400"
+      RPO_TARGET_SECONDS: ${{ inputs.rpo_target_seconds || '3600' }}
+      RTO_TARGET_SECONDS: ${{ inputs.rto_target_seconds || '14400' }}
+      EXERCISE_REGIONAL_RECOVERY: ${{ inputs.exercise_regional_recovery || 'false' }}
       DRILL_EVIDENCE_PATH: ${{ runner.temp }}/postgres-restore-drill.json
     steps:
       - name: Checkout repository
@@ -43,6 +57,10 @@ jobs:
               exit 1
             fi
           done
+          if ! [[ "$RTO_TARGET_SECONDS" =~ ^[0-9]+$ ]] || ! [[ "$RPO_TARGET_SECONDS" =~ ^[0-9]+$ ]]; then
+            printf 'RTO/RPO targets must be positive integers (seconds)\n' >&2
+            exit 1
+          fi
 
       - name: Configure isolated restore role
         uses: aws-actions/configure-aws-credentials@v4
@@ -52,6 +70,84 @@ jobs:
 
       - name: Restore and verify latest automated backup
         run: bash scripts/postgres_restore_drill.sh
+
+      - name: Exercise controlled regional recovery against RTO/RPO
+        if: ${{ env.EXERCISE_REGIONAL_RECOVERY == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Non-destructive: restore into an isolated, temporary instance in the
+          # DR region and never touch the production source instance.
+          start_epoch=$(date +%s)
+          drill_id="dr-exercise-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          target_instance="${SOURCE_DB_INSTANCE_IDENTIFIER}-${drill_id}"
+          cleanup() {
+            aws rds delete-db-instance \
+              --db-instance-identifier "$target_instance" \
+              --skip-final-snapshot \
+              --delete-automated-backups \
+              --region "$AWS_REGION" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          latest_restorable=$(aws rds describe-db-instances \
+            --db-instance-identifier "$SOURCE_DB_INSTANCE_IDENTIFIER" \
+            --region "$AWS_REGION" \
+            --query 'DBInstances[0].LatestRestorableTime' \
+            --output text)
+          if [[ -z "$latest_restorable" || "$latest_restorable" == "None" ]]; then
+            printf 'Unable to determine LatestRestorableTime for source instance\n' >&2
+            exit 1
+          fi
+          restorable_epoch=$(date -u -d "$latest_restorable" +%s)
+          now_epoch=$(date -u +%s)
+          rpo_seconds=$(( now_epoch - restorable_epoch ))
+
+          aws rds restore-db-instance-to-point-in-time \
+            --source-db-instance-identifier "$SOURCE_DB_INSTANCE_IDENTIFIER" \
+            --target-db-instance-identifier "$target_instance" \
+            --restore-time "$latest_restorable" \
+            --db-instance-class "$DRILL_DB_INSTANCE_CLASS" \
+            --db-subnet-group-name "$DRILL_DB_SUBNET_GROUP" \
+            --vpc-security-group-ids "$DRILL_VPC_SECURITY_GROUP_ID" \
+            --no-publicly-accessible \
+            --no-multi-az \
+            --region "$AWS_REGION" >/dev/null
+
+          aws rds wait db-instance-available \
+            --db-instance-identifier "$target_instance" \
+            --region "$AWS_REGION"
+
+          end_epoch=$(date +%s)
+          rto_seconds=$(( end_epoch - start_epoch ))
+
+          rto_ok=false
+          rpo_ok=false
+          if (( rto_seconds <= RTO_TARGET_SECONDS )); then rto_ok=true; fi
+          if (( rpo_seconds <= RPO_TARGET_SECONDS )); then rpo_ok=true; fi
+
+          python3 - "$DRILL_EVIDENCE_PATH" "$drill_id" "$rto_seconds" "$RTO_TARGET_SECONDS" "$rpo_seconds" "$RPO_TARGET_SECONDS" "$rto_ok" "$rpo_ok" <<'PY'
+          import json, sys
+          path, drill_id, rto, rto_target, rpo, rpo_target, rto_ok, rpo_ok = sys.argv[1:]
+          evidence = {
+              "exercise": "regional-recovery",
+              "drill_id": drill_id,
+              "rto_seconds": int(rto),
+              "rto_target_seconds": int(rto_target),
+              "rto_within_objective": rto_ok == "true",
+              "rpo_seconds": int(rpo),
+              "rpo_target_seconds": int(rpo_target),
+              "rpo_within_objective": rpo_ok == "true",
+          }
+          with open(path, "w", encoding="utf-8") as fh:
+              json.dump(evidence, fh, indent=2)
+          PY
+
+          if [[ "$rto_ok" != "true" || "$rpo_ok" != "true" ]]; then
+            printf 'Recovery exercise missed objectives: RTO=%ss (target %ss), RPO=%ss (target %ss)\n' \
+              "$rto_seconds" "$RTO_TARGET_SECONDS" "$rpo_seconds" "$RPO_TARGET_SECONDS" >&2
+            exit 1
+          fi
 
       - name: Upload non-secret drill evidence
         if: always()

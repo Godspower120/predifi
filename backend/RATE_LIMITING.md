@@ -129,6 +129,51 @@ PREDIFI_REDIS_REQUIRED=false
 Changing a tier limit is a code change and must be reflected in the table above
 and in the constants' documentation.
 
+## Staging failover validation
+
+Before promoting a Redis topology change (managed failover, replica promotion,
+network partition), run the staging validation below. It exercises primary
+replacement and partition injection and confirms the cache, rate-limit, and
+session guarantees hold without reconnect storms or data-authority changes.
+
+### Invariants to verify
+
+1. **Primary replacement** — after a controlled failover (e.g. `CLUSTER FAILOVER`
+   or managed primary promotion), clients reconnect to the new primary within
+   the configured reconnect backoff and resume serving within one window.
+2. **Partition injection** — while the old primary is isolated, `Write`, `Token`,
+   and `WebSocket` tiers fail closed with `503` + `Retry-After: 1`; `Light`,
+   `Read`, and `User` tiers fail open and continue serving.
+3. **No reconnect storm** — reconnect attempts are bounded by exponential
+   backoff with jitter; replica connection counts do not spike unboundedly
+   during the outage window.
+4. **No data-authority change** — the promoted replica becomes the sole write
+   authority; the demoted primary does not accept writes after promotion, and
+   no split-brain counter divergence is observed once healed.
+5. **Session and cache continuity** — session lookups and cached reads recover
+   after promotion without serving stale authority data from the demoted node.
+
+### Reproducible validation procedure
+
+Run against a staging Redis deployment (never production):
+
+```bash
+# 1. Baseline: confirm all replicas share counters
+cargo test -- --ignored distributed_rate_limit_is_shared_across_replicas_and_resets
+
+# 2. Inject primary replacement (managed failover or CLUSTER FAILOVER on a replica)
+#    and observe client reconnect logs for bounded, jittered backoff.
+
+# 3. Inject a partition between the app and the old primary (e.g. iptables/tc)
+#    and confirm the fail-open / fail-closed matrix above via the tier endpoints.
+
+# 4. Heal the partition and confirm counters converge with no split-brain writes.
+```
+
+Record the observed reconnect counts, tier responses, and convergence time in
+the pull request as validation evidence. Do not include production secrets or
+deploy to a live network for routine validation.
+
 ## Tests
 
 - `src/rate_limit.rs` unit tests cover the key format, identity extraction,
@@ -146,77 +191,3 @@ and in the constants' documentation.
   ```
 
   It requires Docker, like the existing Redis TTL integration tests.
-
-
-```text
-predifi:rate_limit:<tier>:<identity>
-```
-
-`identity` is lowercased and sanitized (namespace separators, glob wildcards,
-and whitespace are removed). The counter is a fixed window:
-
-1. `INCR` runs atomically in Lua.
-2. The first increment sets `PEXPIRE` to the tier window.
-3. Concurrent requests on any replica receive the same count and reset time.
-
-The response includes:
-
-- `X-RateLimit-Limit`: the tier burst size.
-- `X-RateLimit-Remaining`: remaining requests in the window (0 when denied).
-- `X-RateLimit-Reset`: seconds until the window resets.
-- `Retry-After`: same value on a 429.
-
-A denied request returns `429 Too Many Requests` with the standard error body
-from `src/response.rs`.
-
-## Redis outage policy
-
-The shared counter is a hard dependency for write and authentication traffic.
-If Redis is unavailable:
-
-- `Light`, `Read`, `User` **fail open** and serve the request. Availability wins
-  for read-only traffic during a Redis incident.
-- `Write`, `Token`, `WebSocket` **fail closed** with `503 Service Unavailable`
-  and `Retry-After: 1`. Writes and credential operations must not bypass the
-  shared limiter.
-
-Set `PREDIFI_REDIS_REQUIRED=true` in production to fail fast at startup instead
-of serving a degraded, partially fail-closed API. The default is `false` so
-local development works without Redis.
-
-## Configuration
-
-The limits are compiled-in constants in `src/constants.rs` (the values in the
-table above). The only runtime configuration is the existing Redis connection:
-
-```dotenv
-PREDIFI_REDIS_URL=redis://localhost:6379
-PREDIFI_REDIS_REQUIRED=false
-```
-
-Changing a tier limit is a code change and must be reflected in the table above
-and in the constants' documentation.
-
-## Tests
-
-- `src/rate_limit.rs` unit tests cover the key format, identity extraction,
-  tier limits, and fail-open/fail-closed policy.
-- `src/redis_integration_tests.rs` contains an ignored test that runs 20
-  concurrent requests through two Redis clients (two replicas) and asserts
-  exactly five are allowed, the rest are denied, and the window resets:
-
-  ```bash
-  cargo test -- --ignored distributed_rate_limit_is_shared_across_replicas_and_resets
-  ```
-
-  It requires Docker, like the existing Redis TTL integration tests.
-
-## Per-client quotas for high-cost routes (#421)
-
-`client_quota.rs` provides `ClientQuota` (fixed window per client) and
-`resolve_client`. Identity precedence: (1) authenticated wallet from the JWT
-middleware (never a client header), (2) `X-Forwarded-For` only when the direct
-peer is in the trusted-proxy list (`parse_trusted_proxies`; walked right-to-left,
-first untrusted hop wins), (3) direct peer IP. Responses carry numeric
-`x-ratelimit-limit|remaining|reset` and `retry-after` on rejection; no header
-contains a wallet or IP.

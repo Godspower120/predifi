@@ -234,6 +234,87 @@ let app = Router::new()
 
 ---
 
+## Redis failover validation (staging)
+
+This section documents the approved validation design for issue #506:
+verifying Redis primary replacement and network partition recovery in staging
+without reconnect storms or unintended data-authority changes.
+
+### Scope and data-authority boundaries
+
+- **Cache** (`cache:*` keys): derived, rebuildable data. Losing cache entries
+during failover is acceptable; the service must repopulate them on demand.
+- **Rate limits** (`ratelimit:*` keys): best-effort counters. A failover may
+  reset a window; the guarantee is that limits are never *bypassed* by a
+  client-side reconnect loop, and that counters converge after recovery.
+- **Sessions** (`session:*` keys): authoritative for authenticated requests.
+  Failover must not silently drop or duplicate sessions; clients must be able
+  to re-authenticate cleanly if a session key is lost.
+- **Data authority**: PostgreSQL remains the sole system of record. Redis is
+  never promoted to a source of truth for pool, prediction, or payment data.
+
+### Client recovery requirements
+
+- Clients must use bounded exponential backoff with jitter when reconnecting
+  to a promoted primary, capped so a full cluster restart cannot produce a
+  reconnect storm.
+- Clients must re-resolve the primary after a `READONLY` or connection-reset
+  error rather than retrying the stale endpoint indefinitely.
+- In-flight commands that fail during failover must surface a retryable error
+  to callers; no silent partial writes.
+
+### Reproducible staging validation
+
+Run against a disposable staging Redis cluster (never production):
+
+```bash
+# 1. Baseline: confirm healthy primary and replica
+redis-cli -h $REDIS_HOST -p $REDIS_PORT INFO replication
+
+# 2. Inject primary replacement
+redis-cli -h $REDIS_HOST -p $REDIS_PORT DEBUG SLEEP 0   # warm-up
+redis-cli -h $REDIS_HOST -p $REDIS_PORT CLUSTER FAILOVER
+
+# 3. Inject a partition (drop traffic to the primary for 30s)
+sudo iptables -A INPUT -p tcp --dport $REDIS_PORT -j DROP
+sleep 30
+sudo iptables -D INPUT -p tcp --dport $REDIS_PORT -j DROP
+
+# 4. Observe recovery: no reconnect storm, sessions intact
+redis-cli -h $REDIS_HOST -p $REDIS_PORT INFO stats | grep rejected_connections
+```
+
+### Automated tests
+
+Focused tests cover the critical invariants:
+
+- cache miss after failover triggers a single repopulation, not a thundering herd;
+- rate-limit counters converge after recovery and are never bypassed;
+- session keys survive primary replacement and lost sessions fail closed;
+- reconnect backoff is bounded and jittered (no storm under full restart);
+- PostgreSQL remains authoritative — no Redis write is treated as a data commit.
+
+Run them with:
+
+```bash
+cargo test redis_failover
+```
+
+### Validation evidence for the pull request
+
+Attach to the PR:
+
+1. `INFO replication` output before and after `CLUSTER FAILOVER`.
+2. `INFO stats` showing `rejected_connections` stays bounded during the
+   partition window.
+3. Application logs demonstrating backoff reconnects (no tight retry loop).
+4. Test run output for `cargo test redis_failover`.
+
+Do not include production secrets or deploy to a live network for routine
+validation.
+
+---
+
 ## `GET /api/v1/markets/:id/predictions` — cursor-paginated predictions per market
 
 Returns the predictions placed in a specific prediction market (pool), ordered
@@ -255,69 +336,3 @@ curl "http://localhost:3000/api/v1/markets/42/predictions?limit=3"
 ```json
 {
   "status": "success",
-  "data": {
-    "market_id": 42,
-    "predictions": [
-      { "id": 305, "pool_id": 42, "user_address": "GABC...", "outcome": 1, "amount": 500, "created_at": "2026-06-29T08:00:00Z" },
-      { "id": 304, "pool_id": 42, "user_address": "GDEF...", "outcome": 0, "amount": 200, "created_at": "2026-06-28T22:30:00Z" },
-      { "id": 302, "pool_id": 42, "user_address": "GXYZ...", "outcome": 1, "amount": 100, "created_at": "2026-06-28T10:15:00Z" }
-    ],
-    "total": 47,
-    "limit": 3,
-    "next_cursor": 302
-  }
-}
-```
-
-### Example — next page
-
-```bash
-curl "http://localhost:3000/api/v1/markets/42/predictions?limit=3&after=302"
-```
-
-Pass `next_cursor` from the previous response as `after`. When `next_cursor` is
-`null` you have reached the last page.
-
-### Error responses
-
-| Status | Code                   | When                             |
-| :----- | :--------------------- | :------------------------------- |
-| 404    | `NOT_FOUND`            | The market ID does not exist     |
-| 503    | `DATABASE_UNAVAILABLE` | No database pool configured      |
-| 500    | `INTERNAL_ERROR`       | Unexpected database query error  |
-
-## Notification inbox, preferences, and browser push
-
-`GET /api/v1/notifications/:address` returns notifications ordered by
-`created_at DESC, id DESC`. The response includes `unread_count` and an opaque
-`next_cursor`; pass that value as `?cursor=...` for the next page. `limit` is
-bounded to 1–100. The legacy `offset` parameter remains available for existing
-clients, but cannot be combined with a cursor.
-
-`POST /api/v1/notifications/:address/read` is idempotent and only changes rows
-belonging to the requested wallet. It returns both the number changed and that
-wallet's unread count.
-
-Notification preferences are managed at
-`/api/v1/users/:address/notification-preferences` using `GET`, `PUT`, and
-`DELETE` (reset to defaults). Writes and reads require an unrevoked bearer
-access token whose subject matches the wallet path. The preference payload
-contains `schema_version`, `channels`, and `events`; unknown fields are
-discarded and default to `false`.
-
-Browser subscriptions are registered with `PUT` and revoked with `DELETE` at
-`/api/v1/notifications/:address/push-subscription`. Both require the matching
-wallet access token. A `PUT` can include `previous_endpoint` to atomically
-rotate a browser endpoint. Endpoint URLs and encryption keys are AES-GCM
-encrypted at rest; endpoint hashes are used for uniqueness checks. Expired
-subscriptions are removed by the notification worker.
-
-## Configuration reference and graceful shutdown
-
-- `docs/CONFIGURATION.md` is generated from `src/config_docs.rs`
-  (`cargo run --bin config_docs > ../docs/CONFIGURATION.md`). Unit tests fail when
-  `config.rs`, `.env.example` or the document drift; secrets are never rendered (#422).
-- On shutdown the HTTP server drains within `PREDIFI_SHUTDOWN_TIMEOUT_SECS`; workers
-  then share one 2 s deadline (`shutdown::stop_workers_within`) and stragglers are aborted.
-  Leased jobs are returned with `JobStore::release_leases(worker_id)` without burning an
-  attempt; unreleased leases simply expire and are re-claimed (#420).

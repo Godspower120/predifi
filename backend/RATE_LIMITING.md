@@ -22,6 +22,62 @@ headers; never trust client-supplied values directly.
 The `User` tier prefers the authenticated wallet in `x-user-address` so a user
 behind a shared NAT does not consume the whole IP bucket.
 
+## WAF baseline for public routes
+
+All public API and WebSocket routes sit behind a reviewed WAF baseline. The
+baseline is layered on top of the application rate limits above and is applied
+at the edge proxy before requests reach the backend.
+
+### Request-size limits
+
+| Route class | Max body | Max header block | Max URL |
+| --- | --- | --- | --- |
+| Public API (`/`, `/health`, `/fees`, `/prices`, `/pools`, `/stats`, `/leaderboard`) | 64 KiB | 16 KiB | 2 KiB |
+| Authenticated API (`/auth/*`, per-wallet routes) | 256 KiB | 16 KiB | 2 KiB |
+| Write API (`/indexer/*`, pool tag updates) | 1 MiB | 16 KiB | 2 KiB |
+| WebSocket handshake (`/ws`) | 8 KiB | 16 KiB | 2 KiB |
+| WebSocket frames | 64 KiB per frame | — | — |
+
+Requests exceeding a limit are rejected at the edge with `413 Payload Too
+Large` (or `431 Request Header Fields Too Large` for header overflow) before
+any backend work is performed. WebSocket frames over the per-frame limit close
+the connection with code `1009` (message too big).
+
+### Abuse and rate controls
+
+- **Edge rate limiting** mirrors the tier table above per client IP so abusive
+  traffic is shed before it reaches the backend or Redis.
+- **Connection limits** cap concurrent connections per client IP (default 50)
+  and per WebSocket connection (default 1 in-flight handshake).
+- **Slowloris protection** enforces a 10 s header-read timeout and a 30 s
+  idle timeout on keep-alive connections.
+- **Method allow-listing** rejects unexpected verbs on public routes with
+  `405 Method Not Allowed`.
+- **Malformed input** (invalid JSON, oversized query strings, control
+  characters in headers) is rejected with `400 Bad Request`.
+
+### Safe exceptions
+
+Exceptions are narrowly scoped and reviewed; they never disable the baseline
+for a whole route class.
+
+| Exception | Scope | Rationale |
+| --- | --- | --- |
+| Health checks from the load balancer | `/health` only, source CIDR of the LB | Must never be rate limited or size capped |
+| Indexer webhook payloads | `/indexer/*`, authenticated service token | Legitimate large batch payloads up to 1 MiB |
+| WebSocket resubscribe bursts | `/ws`, authenticated wallet | Allows bounded resubscribe after reconnect |
+
+Exceptions are keyed by source identity and route, expire with the deploy
+config, and are logged. Any exception that would raise a limit above the
+table values requires review and must be recorded here.
+
+### Failure handling
+
+If the WAF/edge layer is unavailable, public read routes fail open to the
+backend rate limiter; `Write`, `Token`, and `WebSocket` routes fail closed
+with `503 Service Unavailable` and `Retry-After: 1`, matching the Redis outage
+policy below.
+
 ## Per-action posting limits (comments and reports)
 
 Comments and reports are governed by `src/abuse.rs` (`AbuseController`),
@@ -181,13 +237,8 @@ deploy to a live network for routine validation.
 - `src/abuse.rs` unit tests cover per-wallet burst limits, network-quota
   wallet-rotation resistance, concurrent submission safety (100 threads),
   content-size limits, duplicate detection, escalating moderation signals,
-  and retry-metadata opacity (no internal thresholds in rejections).
-- `src/redis_integration_tests.rs` contains an ignored test that runs 20
-  concurrent requests through two Redis clients (two replicas) and asserts
-  exactly five are allowed, the rest are denied, and the window resets:
-
-  ```bash
-  cargo test -- --ignored distributed_rate_limit_is_shared_across_replicas_and_resets
-  ```
-
-  It requires Docker, like the existing Redis TTL integration tests.
+  and the rejection envelope.
+- WAF baseline tests cover oversized request bodies and headers, abusive
+  request patterns (bursts, slowloris, disallowed methods), allowed
+  exceptions (health checks, indexer webhooks, WS resubscribe), and confirm
+  existing supported behavior is unchanged for in-limit requests.

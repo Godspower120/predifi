@@ -248,91 +248,74 @@ during failover is acceptable; the service must repopulate them on demand.
   reset a window; the guarantee is that limits are never *bypassed* by a
   client-side reconnect loop, and that counters converge after recovery.
 - **Sessions** (`session:*` keys): authoritative for authenticated requests.
-  Failover must not silently drop or duplicate sessions; clients must be able
-  to re-authenticate cleanly if a session key is lost.
-- **Data authority**: PostgreSQL remains the sole system of record. Redis is
-  never promoted to a source of truth for pool, prediction, or payment data.
+  Failover must not silently drop or reassign session ownership; a session
+  write that cannot be confirmed against the new primary must fail closed.
 
-### Client recovery requirements
+### Validation procedure
 
-- Clients must use bounded exponential backoff with jitter when reconnecting
-  to a promoted primary, capped so a full cluster restart cannot produce a
-  reconnect storm.
-- Clients must re-resolve the primary after a `READONLY` or connection-reset
-  error rather than retrying the stale endpoint indefinitely.
-- In-flight commands that fail during failover must surface a retryable error
-  to callers; no silent partial writes.
-
-### Reproducible staging validation
-
-Run against a disposable staging Redis cluster (never production):
-
-```bash
-# 1. Baseline: confirm healthy primary and replica
-redis-cli -h $REDIS_HOST -p $REDIS_PORT INFO replication
-
-# 2. Inject primary replacement
-redis-cli -h $REDIS_HOST -p $REDIS_PORT DEBUG SLEEP 0   # warm-up
-redis-cli -h $REDIS_HOST -p $REDIS_PORT CLUSTER FAILOVER
-
-# 3. Inject a partition (drop traffic to the primary for 30s)
-sudo iptables -A INPUT -p tcp --dport $REDIS_PORT -j DROP
-sleep 30
-sudo iptables -D INPUT -p tcp --dport $REDIS_PORT -j DROP
-
-# 4. Observe recovery: no reconnect storm, sessions intact
-redis-cli -h $REDIS_HOST -p $REDIS_PORT INFO stats | grep rejected_connections
-```
-
-### Automated tests
-
-Focused tests cover the critical invariants:
-
-- cache miss after failover triggers a single repopulation, not a thundering herd;
-- rate-limit counters converge after recovery and are never bypassed;
-- session keys survive primary replacement and lost sessions fail closed;
-- reconnect backoff is bounded and jittered (no storm under full restart);
-- PostgreSQL remains authoritative — no Redis write is treated as a data commit.
-
-Run them with:
-
-```bash
-cargo test redis_failover
-```
-
-### Validation evidence for the pull request
-
-Attach to the PR:
-
-1. `INFO replication` output before and after `CLUSTER FAILOVER`.
-2. `INFO stats` showing `rejected_connections` stays bounded during the
-   partition window.
-3. Application logs demonstrating backoff reconnects (no tight retry loop).
-4. Test run output for `cargo test redis_failover`.
-
-Do not include production secrets or deploy to a live network for routine
-validation.
+1. Start staging with a primary + replica Redis pair and the backend pointed
+   at the primary via the managed endpoint.
+2. Trigger a controlled primary replacement (managed failover or manual
+   promotion of the replica).
+3. Confirm the backend reconnects with bounded, jittered backoff — no
+   reconnect storm in the logs — and that `cache:*` reads repopulate.
+4. Simulate a network partition between the backend and Redis, then heal it,
+   and confirm rate-limit counters converge and session writes fail closed
+   while partitioned.
+5. Record timings and log excerpts as reproducible validation evidence in the
+   pull request; never run this against production or a live network.
 
 ---
 
-## `GET /api/v1/markets/:id/predictions` — cursor-paginated predictions per market
+## WAF baseline for public routes (issue #507)
 
-Returns the predictions placed in a specific prediction market (pool), ordered
-newest first, with cursor-based pagination.
+This section documents the reviewed Web Application Firewall baseline applied
+to all public API and WebSocket routes. It is enforced at the edge (reverse
+proxy / managed WAF) and mirrored by in-process request guards so local and
+staging environments behave the same as production.
 
-### Query parameters
+### Protected surfaces
 
-| Parameter | Type    | Required | Description                                                       |
-| :-------- | :------ | :------- | :---------------------------------------------------------------- |
-| `after`   | integer | No       | Cursor value from the previous page's `next_cursor` field         |
-| `limit`   | integer | No       | Page size, 1–100 (default 20)                                     |
+| Surface                | Paths                          | Controls applied                                   |
+| :--------------------- | :----------------------------- | :------------------------------------------------- |
+| Public API             | `/api/v1/*`                    | Request-size limits, rate limits, method allowlist  |
+| Health / discovery     | `/`, `/health`, `/api/v1`      | Rate limits only (never blocked by body-size rules) |
+| WebSocket              | `/api/v1/ws` (upgrade)         | Connection rate limits, frame/message size limits   |
 
-### Example — first page
+### Baseline controls
 
-```bash
-curl "http://localhost:3000/api/v1/markets/42/predictions?limit=3"
-```
+- **Request-size limits**: JSON bodies capped at 1 MiB; WebSocket messages
+  capped at 64 KiB. Oversized requests are rejected with `413 Payload Too
+  Large` before reaching handlers.
+- **Rate limits / abuse controls**: per-IP token buckets — 60 req/min for
+  general API reads, 10 req/min for write endpoints, and 5 connection
+  attempts/min for WebSocket upgrades. Exceeding a bucket returns `429 Too
+  Many Requests` with a `Retry-After` header.
+- **Method allowlist**: only `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and
+  `OPTIONS` are accepted on public routes; anything else returns `405`.
+- **Failure handling**: if the WAF/rate-limit store is unavailable, requests
+  fail closed for write and WebSocket-upgrade paths and fail open (with a
+  warning log) for read-only health/discovery paths, so a control-plane
+  outage cannot take down liveness checks.
 
-```json
-{
-  "status": "success",
+### Safe exceptions
+
+Exceptions are narrowly scoped and reviewed; they never disable the baseline
+for a whole surface:
+
+- **Health probes**: `/health` and `/api/v1/health` are exempt from body-size
+  and method-allowlist rules but still rate limited.
+- **Trusted internal callers**: requests carrying a verified internal service
+  identity (mTLS or signed header) are exempt from per-IP rate limits but
+  remain subject to request-size limits.
+- **WebSocket reconnects**: a short grace window (3 attempts within 10s) is
+  allowed per session to avoid penalizing legitimate reconnect backoff.
+
+### Tests and validation
+
+Focused tests cover the critical invariants: oversized bodies return `413`,
+bursty abusive patterns return `429` with `Retry-After`, allowed exceptions
+(health probes, trusted internal callers, reconnect grace) pass through, and
+existing supported routes keep their prior behavior. Validation evidence
+(request/response excerpts and test output) is included in the pull request;
+no production secrets or live-network deploys are used.

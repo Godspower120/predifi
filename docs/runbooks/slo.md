@@ -186,20 +186,24 @@ index as needed.
 
 **Owner:** backend-oncall · **Severity:** critical
 
-**User impact:** The indexer backlog has been above 50 jobs for a large part of
-the last hour. New stakes, pools, and resolutions show up late or not at all.
+**User impact:** For a large part of the last hour, the backend has been more
+than 30 seconds behind ledger close when projecting events. New stakes, pools,
+and resolutions show up late or not at all.
 
 **Dashboards & queries:**
 - `/d/predifi-slo` → *Indexer freshness*.
-- `app_worker_queue_depth`, `app_worker_dlq_depth`
+- `time() - max(app_indexer_last_indexed_ledger_close_time_seconds)`
+- `max(app_indexer_projection_lag_ledgers)`
+- Backlog / DLQ: `app_worker_queue_depth`, `app_worker_dlq_depth`
 
-**Diagnosis:** Follow [WorkerQueueBacklog](worker.md#workerqueuebacklog) and
-check for [WorkerDLQBacklog](worker.md#workerdlqbacklog).
+**Diagnosis:** Follow [IndexerProjectionLag](worker.md#indexerprojectionlag)
+and check for [WorkerQueueBacklog](worker.md#workerqueuebacklog) and
+[WorkerDLQBacklog](worker.md#workerdlqbacklog).
 
 **Safe mitigation:** As in the worker runbooks.
 
-**Verification:** `slo:indexer_freshness:error_ratio_rate5m` is 0 and the
-backlog is draining.
+**Verification:** `slo:indexer_freshness:error_ratio_rate5m` is 0 and the lag
+gauges are falling.
 
 **Rollback:** As in the worker runbooks.
 
@@ -214,12 +218,15 @@ contract event problems → contract-oncall.
 
 **User impact:** Users intermittently see stale data.
 
-**Dashboards & queries:** `avg_over_time(slo:indexer_freshness:stale[1d])` and
-`max_over_time(app_worker_queue_depth[1d])`.
+**Dashboards & queries:**
+- `avg_over_time(slo:indexer_freshness:stale[1d])`,
+  `max_over_time(app_indexer_projection_lag_ledgers[1d])`
+- Cause-level backlog trend: `max_over_time(app_worker_queue_depth[1d])`.
 
 **Diagnosis:** Look for a daily pattern (traffic peaks, RPC provider limits).
-Recurring short backlogs usually mean the worker's throughput is close to
-peak event volume.
+Recurring short lag spikes usually mean the listener's throughput is close to
+peak event volume; if enrichment was being shed during them, check
+`app_indexer_load_shed_active` and the worker runbook's load-shedding section.
 
 **Safe mitigation:** Increase worker throughput or RPC quota in a normal change.
 
@@ -239,7 +246,8 @@ peak event volume.
 so a real outage would not page.
 
 **Dashboards & queries:**
-- `absent(app_http_requests_total)`, `absent(app_worker_queue_depth)`
+- `absent(app_http_requests_total)`, `absent(app_worker_queue_depth)`,
+  `absent(app_indexer_last_indexed_ledger_close_time_seconds)`
 - Prometheus → *Status → Targets* for the `predifi` job.
 
 **Diagnosis:**

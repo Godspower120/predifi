@@ -8,7 +8,7 @@
 #   api-availability   99.5%  non-5xx responses on user-facing routes
 #   api-latency        99.0%  user-facing responses served in <= 500ms
 #   tx-preparation     99.5%  fee/price/pool reads the wallet flow needs, non-5xx and <= 1s
-#   indexer-freshness  99.0%  minutes in which the indexer backlog is <= 50 jobs
+#   indexer-freshness  99.0%  minutes in which ledger-close-to-projection lag is <= 30s
 #
 # Burn-rate alerting follows the multi-window, multi-burn-rate pattern:
 #   fast burn  (page)   14.4x over 1h AND 5m   -> 2% of the 28d budget in 1 hour
@@ -162,12 +162,14 @@ groups:
             sum(rate(app_http_request_duration_seconds_count{path=~".*/v1/(fees|prices|pools/[^/]+)"}[3d]))
           )
 
-      # Indexer freshness: 1 for every evaluation in which the backlog is above
-      # the freshness threshold, 0 otherwise. Averaging it over a window gives
-      # the share of "stale" minutes. See docs/observability/slos.md for why this
-      # backlog proxy is used until a ledger-lag gauge exists.
+      # Indexer freshness: 1 for every evaluation in which the seconds between
+      # a ledger closing and the backend having durably projected it exceed the
+      # freshness threshold, 0 otherwise. Averaging it over a window gives the
+      # share of "stale" minutes. See docs/observability/slos.md. The close-time
+      # gauge is only updated from RPC-provided ledger close times, never
+      # defaulted to 0, so a missing input surfaces through SloIndicatorDataMissing.
       - record: slo:indexer_freshness:stale
-        expr: max(app_worker_queue_depth) > bool 50
+        expr: (time() - max(app_indexer_last_indexed_ledger_close_time_seconds)) > bool 30
 
   - name: predifi_sli_windows
     interval: 1m
@@ -372,7 +374,7 @@ groups:
 
       # Guard: an SLO with no data reads as "100% healthy". Page someone instead.
       - alert: SloIndicatorDataMissing
-        expr: absent(app_http_requests_total) or absent(app_worker_queue_depth)
+        expr: absent(app_http_requests_total) or absent(app_worker_queue_depth) or absent(app_indexer_last_indexed_ledger_close_time_seconds)
         for: 10m
         labels:
           severity: warning

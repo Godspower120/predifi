@@ -35,6 +35,10 @@ pub const MIN_QUOTE_INPUT: u64 = 1;
 /// Guards against overflow in the pricing math.
 pub const MAX_QUOTE_INPUT: u64 = 1_000_000_000_000_000;
 
+/// Maximum validated quote input amount, in the same i64 domain the
+/// validated request types use. Mirrors [`MAX_QUOTE_INPUT`].
+pub const MAX_QUOTE_INPUT_AMOUNT: i64 = MAX_QUOTE_INPUT as i64;
+
 /// Maximum price impact, in basis points, that a quote may report before it
 /// is considered unsupported / unsafe to sign. 5000 bps == 50%.
 pub const MAX_PRICE_IMPACT_BPS: u32 = 5_000;
@@ -114,3 +118,108 @@ pub const MAX_CAPABILITY_FEATURE_LEN: usize = 64;
 
 /// Maximum length, in bytes, of a capability registry entry-point name.
 pub const MAX_CAPABILITY_ENTRYPOINT_LEN: usize = 128;
+
+// ---------------------------------------------------------------------------
+// Process / worker defaults
+// ---------------------------------------------------------------------------
+
+/// Default graceful-shutdown budget for HTTP and background workers.
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+
+/// Default number of Stellar events projected per indexer batch. Chunking a
+/// catch-up window keeps each transaction bounded; see
+/// `docs/runbooks/worker.md` (`PREDIFI_INDEXER_MAX_BATCH_SIZE`).
+pub const DEFAULT_INDEXER_MAX_BATCH_SIZE: usize = 500;
+
+// ---------------------------------------------------------------------------
+// JWT security constants (see backend/JWT_SECURITY_HARDENING.md)
+// ---------------------------------------------------------------------------
+
+/// Access-token lifetime in seconds (1 hour).
+pub const JWT_ACCESS_TOKEN_EXPIRY_SECS: u64 = 3_600;
+/// Refresh-token lifetime in seconds (7 days).
+pub const JWT_REFRESH_TOKEN_EXPIRY_SECS: u64 = 7 * 24 * 3_600;
+/// Minimum acceptable signing-secret length in bytes.
+pub const JWT_SECRET_MIN_LENGTH: usize = 32;
+/// Minimum plausible encoded JWT length in bytes.
+pub const JWT_MIN_LENGTH: usize = 32;
+/// Number of dot-separated parts in a compact JWS token.
+pub const JWT_PARTS_COUNT: usize = 3;
+
+// ---------------------------------------------------------------------------
+// Rate limiting (see backend/RATE_LIMITING.md)
+// ---------------------------------------------------------------------------
+
+/// Process-wide default limiter period, in seconds.
+pub const RATE_LIMIT_PERIOD_SECS: u64 = 60;
+/// Process-wide default limiter burst size.
+pub const RATE_LIMIT_BURST_SIZE: u32 = 100;
+
+/// Cheapest tier (health, small lookups): burst / window seconds.
+pub const RATE_LIMIT_LIGHT_BURST: u32 = 30;
+pub const RATE_LIMIT_LIGHT_PERIOD_SECS: u64 = 10;
+/// Read tier (list/detail endpoints).
+pub const RATE_LIMIT_READ_BURST: u32 = 120;
+pub const RATE_LIMIT_READ_PERIOD_SECS: u64 = 10;
+/// Per-user tier (authenticated wallet actions).
+pub const RATE_LIMIT_USER_BURST: u32 = 60;
+pub const RATE_LIMIT_USER_PERIOD_SECS: u64 = 60;
+/// Write tier (pool creation, stakes, claims).
+pub const RATE_LIMIT_WRITE_BURST: u32 = 30;
+pub const RATE_LIMIT_WRITE_PERIOD_SECS: u64 = 10;
+/// Token tier (login/refresh brute-force protection).
+pub const RATE_LIMIT_TOKEN_BURST: u32 = 10;
+pub const RATE_LIMIT_TOKEN_PERIOD_SECS: u64 = 60;
+/// WebSocket connection message tier.
+pub const RATE_LIMIT_WS_BURST: u32 = 20;
+pub const RATE_LIMIT_WS_PERIOD_SECS: u64 = 10;
+
+// ---------------------------------------------------------------------------
+// Request body size limits
+// ---------------------------------------------------------------------------
+
+/// Admin action bodies (log level, operational toggles).
+pub const MAX_BODY_BYTES_ADMIN: usize = 4 * 1_024;
+/// Token refresh / logout bodies.
+pub const MAX_BODY_BYTES_TOKEN_REFRESH: usize = 4 * 1_024;
+/// User interest list updates.
+pub const MAX_BODY_BYTES_INTERESTS: usize = 8 * 1_024;
+/// Portfolio export request bodies.
+pub const MAX_BODY_BYTES_PORTFOLIO_EXPORT: usize = 8 * 1_024;
+/// Pool creation payloads decoded from contract events.
+pub const MAX_BODY_BYTES_POOL_CREATED: usize = 64 * 1_024;
+/// Indexer event ingest payloads.
+pub const MAX_BODY_BYTES_INDEXER_EVENT: usize = 64 * 1_024;
+/// Tag attach/detach payloads.
+pub const MAX_BODY_BYTES_TAGS: usize = 8 * 1_024;
+/// Pool template create/update payloads.
+pub const MAX_BODY_BYTES_POOL_TEMPLATE: usize = 64 * 1_024;
+
+// ---------------------------------------------------------------------------
+// Validated domain field bounds
+// ---------------------------------------------------------------------------
+
+/// Maximum length of a Stellar account address (`G...`, 56 chars).
+pub const MAX_ADDRESS_LEN: usize = 56;
+/// Maximum characters in a pool template's free-text name.
+pub const MAX_TEMPLATE_TEXT_LEN: usize = 280;
+/// Maximum characters in a pool template's description.
+pub const MAX_TEMPLATE_DESCRIPTION_LEN: usize = 2_000;
+/// Maximum template duration or recurrence interval, in seconds (365 days).
+pub const MAX_TEMPLATE_SECONDS: i64 = 365 * 24 * 3_600;
+/// Maximum zero-based pagination offset accepted by list endpoints.
+pub const MAX_PAGE_OFFSET: i64 = 10_000;
+/// Maximum template rows returned by one list query.
+pub const MAX_TEMPLATES_PER_LIST: i64 = 100;
+/// Maximum interest labels stored per user.
+pub const MAX_INTERESTS_PER_USER: usize = 50;
+/// Maximum characters in one interest label.
+pub const MAX_INTEREST_LEN: usize = 64;
+/// Maximum notification ids accepted by a read-state update.
+pub const MAX_NOTIFICATION_IDS: usize = 100;
+/// Maximum wallets accepted in one portfolio aggregation request.
+pub const MAX_PORTFOLIO_WALLETS: usize = 10;
+/// Maximum tags attached to a single pool.
+pub const MAX_TAGS_PER_POOL: usize = 10;
+/// Maximum characters in a single tag.
+pub const MAX_TAG_LEN: usize = 32;

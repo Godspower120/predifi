@@ -35,7 +35,7 @@ reject a PR that changes one without the other.
 | `api-availability` | Public API | Non-5xx responses / all responses on user-facing routes | **99.5%** | 0.5% of requests (~3h 22m of full outage) |
 | `api-latency` | Public API | Responses served in ≤ 500ms / all responses on user-facing routes | **99.0%** | 1% of requests |
 | `tx-preparation` | Transaction preparation | `/v1/fees`, `/v1/prices`, `/v1/pools/<id>` responses that are non-5xx **and** ≤ 1s / all such responses | **99.5%** | 0.5% of requests |
-| `indexer-freshness` | Indexing | Minutes in which the indexer backlog is ≤ 50 jobs / all minutes | **99.0%** | ~6h 43m of stale minutes |
+| `indexer-freshness` | Indexing | Minutes in which ledger-close-to-projection lag is ≤ 30s / all minutes | **99.0%** | ~6h 43m of stale minutes |
 
 ### Why these indicators
 
@@ -57,18 +57,27 @@ threshold is looser than the general API because users tolerate a short wait
 right before signing, but not a failure.
 
 **Indexer freshness.** Users judge the indexer by whether a stake they just
-made shows up. The direct measure would be *seconds between a ledger closing
-and the backend having indexed it*. That gauge does not exist yet, so the SLI
-uses the worker backlog as a proxy: a backlog above 50 jobs (the existing
-`WorkerQueueBacklog` threshold) means new events wait behind old ones.
+made shows up, so the SLI measures the real thing: *seconds between a ledger
+closing and the backend having durably projected it*. The listener records the
+close time of the newest ledger whose events were committed to the database in
+`app_indexer_last_indexed_ledger_close_time_seconds`; the SLI is stale whenever
+`time() − that gauge > 30s` (roughly one ledger plus one poll interval plus
+projection headroom). Two supporting gauges are exposed for diagnosis:
 
-**Instrumentation follow-up:** add an
-`app_indexer_last_indexed_ledger_close_time_seconds` gauge and switch the
-freshness SLI to `time() − gauge ≤ 30s`. Also wire
-`Metrics::record_worker_queue_depth` into the worker loop — today it is only
-called from tests, so the proxy reads 0 (see
-[runbook known gaps](../runbooks/README.md#known-gaps)).
-`SloIndicatorDataMissing` pages if the inputs disappear entirely.
+- `app_indexer_last_indexed_ledger` — newest ledger sequence durably projected.
+- `app_indexer_projection_lag_ledgers` — RPC-reported network head ledger minus
+  the last projected ledger.
+
+**Missing-gauge behavior.** If the RPC provider does not return a ledger close
+time for a batch, the close-time gauge keeps its previous value rather than
+reading 0 (a 0 would look like maximum freshness and silently disable the
+SLI). The ledger-sequence gauges still update, so operators can compare them
+against the chain. If the close-time gauge disappears from `/metrics` entirely,
+`SloIndicatorDataMissing` pages; a gauge that stops updating but keeps being
+scraped shows up as growing lag in the SLI instead. `Metrics::record_worker_queue_depth`
+is called from the listener loop each poll cycle, so the backlog gauges
+(`app_worker_queue_depth`, `app_worker_dlq_depth`) stay live as a cause-level
+signal alongside the direct lag measure.
 
 ## Alerting: multi-window, multi-burn-rate
 

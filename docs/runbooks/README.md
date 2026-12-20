@@ -110,10 +110,9 @@ runbooks, but the affected alerts cannot fire until fixed:
 - `db_pool_utilization_ratio` is documented in `backend/src/db/README.md` but is
   not registered in `backend/src/metrics.rs`, so the two connection-pool alerts
   currently have no data.
-- `Metrics::record_worker_queue_depth` is only called from tests, so
-  `app_worker_queue_depth` / `app_worker_dlq_depth` stay at 0 in production.
-  The worker alerts and the indexer-freshness SLO depend on it being wired into
-  the worker loop.
+- `Metrics::record_worker_queue_depth` is called from the listener loop every
+  poll cycle, so `app_worker_queue_depth` / `app_worker_dlq_depth` are live in
+  production and drive the worker alerts and the indexer-freshness SLI.
 - There is no HTTP endpoint for replaying dead-lettered jobs; replay requires
   `JobQueue::requeue_from_dlq` from an operator binary or a restart-time hook
   (see [worker.md](worker.md#workerdlqbacklog)).

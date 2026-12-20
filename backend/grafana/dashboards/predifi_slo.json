@@ -51,7 +51,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "API availability — budget left",
+      "title": "API availability \u2014 budget left",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -120,7 +120,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "API latency (≤ 500ms) — budget left",
+      "title": "API latency (\u2264 500ms) \u2014 budget left",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -189,7 +189,7 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Transaction preparation — budget left",
+      "title": "Transaction preparation \u2014 budget left",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -258,7 +258,7 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Indexer freshness — budget left",
+      "title": "Indexer freshness \u2014 budget left",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -340,7 +340,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "API availability — error ratio",
+      "title": "API availability \u2014 error ratio",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -414,7 +414,7 @@
     {
       "id": 8,
       "type": "timeseries",
-      "title": "API availability — burn rate",
+      "title": "API availability \u2014 burn rate",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -512,7 +512,7 @@
     {
       "id": 9,
       "type": "row",
-      "title": "API latency (≤ 500ms)",
+      "title": "API latency (\u2264 500ms)",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -525,7 +525,7 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "API latency (≤ 500ms) — error ratio",
+      "title": "API latency (\u2264 500ms) \u2014 error ratio",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -599,7 +599,7 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "API latency (≤ 500ms) — burn rate",
+      "title": "API latency (\u2264 500ms) \u2014 burn rate",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -710,7 +710,7 @@
     {
       "id": 13,
       "type": "timeseries",
-      "title": "Transaction preparation — error ratio",
+      "title": "Transaction preparation \u2014 error ratio",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -784,7 +784,7 @@
     {
       "id": 14,
       "type": "timeseries",
-      "title": "Transaction preparation — burn rate",
+      "title": "Transaction preparation \u2014 burn rate",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -895,7 +895,7 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "Indexer freshness — error ratio",
+      "title": "Indexer freshness \u2014 error ratio",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -969,7 +969,7 @@
     {
       "id": 17,
       "type": "timeseries",
-      "title": "Indexer freshness — burn rate",
+      "title": "Indexer freshness \u2014 burn rate",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1053,6 +1053,98 @@
           }
         },
         "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 9001,
+      "type": "timeseries",
+      "title": "Indexer freshness \u2014 projection lag",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Bad events / valid events. Budget line = 0.01.",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "time() - max(app_indexer_last_indexed_ledger_close_time_seconds)",
+          "legendFormat": "lag seconds"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max(app_indexer_projection_lag_ledgers)",
+          "legendFormat": "lag ledgers"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "vector(30)",
+          "legendFormat": "SLO budget (30s)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 2
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lag ledgers"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "SLO budget (30s)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {

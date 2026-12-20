@@ -11,6 +11,12 @@ const customJestConfig = {
   setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
   testEnvironment: "jest-environment-jsdom",
   moduleNameMapper: {
+    // The upstream preview source is currently absent. Prefer it when restored;
+    // otherwise fail explicitly unless a focused test mocks this boundary.
+    "^@/lib/tradePreview$": [
+      "<rootDir>/lib/tradePreview",
+      "<rootDir>/test-utils/missingTradePreview.ts",
+    ],
     "^@/(.*)$": "<rootDir>/$1",
   },
   // ── Accessibility journeys (Issue #351) ───────────────────────────────────
@@ -28,6 +34,8 @@ const customJestConfig = {
   // Journey tests drive full route transitions and dialogs; give them room so
   // CI does not flake on slower runners.
   testTimeout: 20000,
+  // Playwright specs live under visual/ and are run by Playwright, not Jest.
+  testPathIgnorePatterns: ["/node_modules/", "<rootDir>/visual/"],
 
   // ── Coverage (Issue #1812) ────────────────────────────────────────────────
   //

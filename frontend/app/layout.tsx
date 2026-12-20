@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import { DM_Mono } from "next/font/google";
+import localFont from "next/font/local";
 import { getDirection } from "@/lib/rtl";
 import "./globals.css";
 import { SWRProvider } from "@/components/providers/SWRProvider";
@@ -13,12 +13,30 @@ import { WalletProvider, ThemeProvider } from "@/lib/context";
 const SITE_DESCRIPTION =
   "PrediFi is a decentralized prediction market protocol built on the Stellar network with Soroban smart contracts.";
 
-const dmMono = DM_Mono({
-  subsets: ["latin"],
-  weight: ["300", "400", "500"],
+// Vendored so builds and screenshots do not depend on a Google Fonts fetch.
+// The bytes are pinned in public/fonts and covered by the visual baselines.
+const dmMono = localFont({
+  src: [
+    {
+      path: "../public/fonts/DMMono-Light.ttf",
+      weight: "300",
+      style: "normal",
+    },
+    {
+      path: "../public/fonts/DMMono-Regular.ttf",
+      weight: "400",
+      style: "normal",
+    },
+    {
+      path: "../public/fonts/DMMono-Medium.ttf",
+      weight: "500",
+      style: "normal",
+    },
+  ],
   variable: "--font-dm-mono",
   display: "swap",
   preload: true,
+  fallback: ["monospace"],
 });
 
 export const metadata: Metadata = {

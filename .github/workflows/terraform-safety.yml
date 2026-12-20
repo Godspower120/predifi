@@ -57,6 +57,26 @@ jobs:
           grep -q -- '-refresh-only' .github/workflows/terraform-drift.yml
           grep -q -- '-lock=false' .github/workflows/terraform-drift.yml
 
+      - name: Runtime secrets must not be embedded in user data or Terraform outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Runtime secrets are delivered through workload identity (instance role /
+          # IRSA) and fetched at boot, never baked into user_data or exposed via
+          # Terraform outputs. Rotation must not require replacing instances.
+          if grep -rnE 'user_data[[:space:]]*=[[:space:]]*.*(secret|password|token|api[_-]?key|private[_-]?key)' terraform; then
+            printf 'Terraform user_data appears to embed a secret; deliver it via workload identity instead.\n' >&2
+            exit 1
+          fi
+          if grep -rnE 'output[[:space:]]+"[^"]*(secret|password|token|api[_-]?key|private[_-]?key)[^"]*"' terraform; then
+            printf 'Terraform output exposes a secret; remove it and rely on workload identity.\n' >&2
+            exit 1
+          fi
+          if grep -rnE 'sensitive[[:space:]]*=[[:space:]]*true' terraform | grep -qiE 'secret|password|token|api[_-]?key'; then
+            printf 'Terraform marks a secret value sensitive; centralize delivery via workload identity.\n' >&2
+            exit 1
+          fi
+
       - name: Validate configurations
         shell: bash
         run: |

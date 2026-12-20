@@ -18,6 +18,8 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[releases/staged-deployment-checklist.md](./releases/staged-deployment-checklist.md)** | Ordered, auditable staged deployment, verification, sign-off, and rollback procedure | Current |
 | **[MAINTAINER_HANDOFF_CHECKLIST.md](./MAINTAINER_HANDOFF_CHECKLIST.md)** | Critical-component maintainer ownership transfer, access rotation, and continuity checklist | Current |
 | **[OPENAPI_CLIENT_GENERATION.md](./OPENAPI_CLIENT_GENERATION.md)** | Guide for generating client SDKs in TypeScript, Python, and Rust | Current |
+| **[API_CHANGELOG.md](./API_CHANGELOG.md)** | Deterministic, machine-readable route/field/error changelog generated from OpenAPI diffs | Current |
+| **[API_FUZZING.md](./API_FUZZING.md)** | Bounded black-box fuzzing for request bodies, queries, IDs and metadata | Current |
 | **[SMART_CONTRACT_DEPLOYMENT_GUIDE.md](./SMART_CONTRACT_DEPLOYMENT_GUIDE.md)** | Step-by-step guide for deploying PrediFi smart contracts to Stellar testnet and mainnet | Current |
 | **[quickstart.md](./quickstart.md)** | Quick start guide for developers | Current |
 | **[ARCHITECTURE_OVERVIEW.md](./ARCHITECTURE_OVERVIEW.md)** | System architecture and component overview | Current |

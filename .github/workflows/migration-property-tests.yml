@@ -1,0 +1,62 @@
+name: Migration Property Tests
+
+on:
+  push:
+    branches: ["main", "develop"]
+    paths:
+      - "backend/migrations/**"
+      - "backend/migration-property-tests/**"
+      - ".github/workflows/migration-property-tests.yml"
+  pull_request:
+    branches: ["main", "develop"]
+    paths:
+      - "backend/migrations/**"
+      - "backend/migration-property-tests/**"
+      - ".github/workflows/migration-property-tests.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: migration-property-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade-matrix:
+    name: Upgrade Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path backend/migration-property-tests/Cargo.toml --all -- --check
+
+      - name: Lint
+        run: cargo clippy --manifest-path backend/migration-property-tests/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run upgrade matrix
+        run: cargo test --manifest-path backend/migration-property-tests/Cargo.toml

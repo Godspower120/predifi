@@ -1,0 +1,83 @@
+name: Visual Regression
+
+on:
+  pull_request:
+    paths:
+      - "frontend/**"
+      - ".github/workflows/visual-regression.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/visual-regression.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: visual-regression-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  screenshots:
+    name: Screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The image tag must match the pinned @playwright/test version in
+    # frontend/package.json so the browser and system libraries are identical
+    # to the ones the baselines were captured with.
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.1-noble
+      options: --user root
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      CI: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+      VISUAL_BASELINE_BASE_REF: ${{ github.base_ref }}
+      VISUAL_BASELINE_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'visual-baseline-approved') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Trust workspace
+        working-directory: .
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: latest
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build:visual
+
+      - name: Check baseline approval
+        run: node visual/scripts/check-baseline-approval.mjs
+
+      - name: Run visual regression tests
+        run: pnpm run test:visual
+
+      - name: Upload visual report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-regression-report
+          path: |
+            frontend/visual/report
+            frontend/visual/test-results
+          retention-days: 14

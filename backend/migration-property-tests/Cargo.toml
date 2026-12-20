@@ -1,0 +1,21 @@
+[package]
+name = "predifi-migration-property-tests"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic property tests for PrediFi SQL migrations across supported schema histories"
+publish = false
+
+# Standalone harness: it must not join the backend package's workspace.
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio-rustls",
+    "postgres",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+proptest = "1.6"

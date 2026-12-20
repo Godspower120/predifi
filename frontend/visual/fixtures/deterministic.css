@@ -1,0 +1,28 @@
+/*
+ * Applied only while a screenshot is taken.
+ *
+ * Animations, transitions, smooth scrolling, and carets introduce
+ * run-to-run differences that have nothing to do with a visual regression.
+ * The font stack is already pinned to the vendored DM Mono files, so there is
+ * no fallback font to swap in mid-capture.
+ */
+*,
+*::before,
+*::after {
+  animation: none !important;
+  transition: none !important;
+  caret-color: transparent !important;
+  scroll-behavior: auto !important;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-size-adjust: 100%;
+}
+
+/* Keep the fixed layout from reflowing because of a transient scrollbar. */
+html,
+body {
+  overflow-anchor: none;
+}

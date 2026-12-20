@@ -202,17 +202,13 @@ export function useStellarTransaction<TParams>(
   // Identity key: account data is owned by (network, address). Any change
   // invalidates in-flight runs and all account-scoped UI state.
   const identityKey = address ? `${network ?? "unknown"}:${address}` : null;
-  const prevIdentityRef = useRef<string | null>(null);
-  // Previous network, tracked independently of the address so a wallet switch
-  // (same network, different address) resets to idle while a network switch
-  // (same address, different network) aborts in-flight preparation (#447).
-  const prevNetworkRef = useRef<string | null>(null);
-  // Network captured at the start of each run; used to detect a mid-preparation
-  // network switch and abort stale preparation (issue #447).
-  const runNetworkRef = useRef<string | null>(null);
-  // Latest status, read inside the effect without re-subscribing to status changes.
-  const statusRef = useRef(status);
-  statusRef.current = status;
+  const identityRef = useRef(identityKey);
+  const identityGenerationRef = useRef(0);
+  const signingIdentity = `${identityKey}:${activeSigningAddress}`;
+  const signingIdentityRef = useRef(signingIdentity);
+  if (signingIdentityRef.current !== signingIdentity) identityGenerationRef.current += 1;
+  signingIdentityRef.current = signingIdentity;
+  identityRef.current = identityKey;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -393,6 +389,7 @@ export function useStellarTransaction<TParams>(
 
       const executionAddress = address;
       const executionIdentity = identityKey;
+      const executionGeneration = identityGenerationRef.current;
       intentRef.current = txIntent;
       persistResult("running", txIntent);
       setStatus("running");
@@ -406,6 +403,10 @@ export function useStellarTransaction<TParams>(
         refreshAccountState,
         maxAutoRetries,
         userConfirmedRetry,
+        isCurrent: () => mountedRef.current &&
+          identityGenerationRef.current === executionGeneration &&
+          addressRef.current === executionAddress &&
+          activeSigningAddressRef.current === executionAddress,
       });
 
       // Save the final result against the wallet that started the transaction.
@@ -421,6 +422,7 @@ export function useStellarTransaction<TParams>(
       // Do not let an old wallet's result overwrite the current wallet's UI.
       if (
         !mountedRef.current ||
+        identityGenerationRef.current !== executionGeneration ||
         addressRef.current !== executionAddress ||
         prevIdentityRef.current !== executionIdentity
       ) {

@@ -39,6 +39,7 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[faq.md](./faq.md)** | Frequently asked questions | Current |
 | **[project-structure.md](./project-structure.md)** | Repository and project organization | Current |
 | **[local-development.md](./local-development.md)** | Local development environment setup | Current |
+| **[DEVCONTAINER_PROFILE.md](./DEVCONTAINER_PROFILE.md)** | Reproducible Dev Container profile, failure handling, and host compatibility | Current |
 | **[running-tests.md](./running-tests.md)** | Testing procedures and guidelines | Current |
 | **[ACCESSIBILITY.md](./ACCESSIBILITY.md)** | Accessibility features and compliance | Current |
 | **[ADVANCED_HEALTH_CHECKS.md](./ADVANCED_HEALTH_CHECKS.md)** | Advanced health check configuration and monitoring | Current |

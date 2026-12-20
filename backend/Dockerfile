@@ -3,6 +3,11 @@
 # ── Build Stage ──────────────────────────────────────────────────────────────
 # Multi-stage build optimized for production deployment.
 # Uses layer caching to speed up rebuilds when only source code changes.
+#
+# Base-image patch refresh: both base images are pinned by digest so rebuilds
+# are reproducible. The scheduled base-image refresh workflow detects when
+# upstream digests change, updates the pins below, and triggers a rebuild.
+# See docs/operations/base-image-patch-refresh.md for the remediation policy.
 
 FROM rust:1.85-bookworm@sha256:e51d0265072d2d9d5d320f6a44dde6b9ef13653b035098febd68cce8fa7c0bc4 AS builder
 WORKDIR /app

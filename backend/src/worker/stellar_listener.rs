@@ -486,6 +486,7 @@ pub fn spawn(
     timeout: Duration,
     max_batch_size: usize,
 ) -> JoinHandle<()> {
+    let finality = crate::indexer_policy::FinalityPolicy::from_env();
     crate::tracing_context::spawn_worker("stellar_listener", async move {
         run_worker(
             rpc_url,
@@ -496,6 +497,7 @@ pub fn spawn(
             metrics,
             timeout,
             max_batch_size,
+            finality,
         )
         .await;
     })
@@ -534,6 +536,7 @@ pub async fn run_worker(
     metrics: Option<Arc<Metrics>>,
     timeout: Duration,
     max_batch_size: usize,
+    finality: crate::indexer_policy::FinalityPolicy,
 ) {
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -618,6 +621,22 @@ pub async fn run_worker(
                         "stellar events received"
                     );
 
+                    // #434: apply explicit finality policy before projection.
+                    let safe_head = finality.safe_commit_ledger(result.latest_ledger);
+                    let (safe_events, pending_events): (Vec<_>, Vec<_>) = events
+                        .into_iter()
+                        .partition(|e| finality.evaluate(e.ledger, result.latest_ledger) == crate::indexer_policy::FinalityState::Safe);
+                    if !pending_events.is_empty() {
+                        info!(
+                            pending = pending_events.len(),
+                            safe_head,
+                            network_head = result.latest_ledger,
+                            confirmation_lag_ledgers = finality.confirmation_lag_ledgers,
+                            "deferring events inside finality window"
+                        );
+                    }
+                    let events = safe_events;
+
                     let mut all_chunks_succeeded = true;
                     let chunks: Vec<_> = events.chunks(batch_size).collect();
                     let total_chunks = chunks.len();
@@ -627,9 +646,10 @@ pub async fn run_worker(
                         let is_last = idx + 1 == total_chunks;
                         let chunk_max_ledger = chunk.iter().map(|e| e.ledger).max().unwrap_or(cursor);
                         let next_checkpoint = if is_last {
-                            result.latest_ledger + 1
+                            // Never advance checkpoint past the safe/finality boundary.
+                            safe_head.saturating_add(1).min(result.latest_ledger + 1)
                         } else {
-                            (chunk_max_ledger + 1).min(result.latest_ledger + 1)
+                            (chunk_max_ledger + 1).min(safe_head.saturating_add(1))
                         };
 
                         match commit_event_batch_atomic(
@@ -713,7 +733,8 @@ pub async fn run_worker(
                             "delivery contained only duplicate event identities; nothing to project"
                         );
                     }
-                    let new_cursor = result.latest_ledger + 1;
+                    // Respect finality boundary even when there are no safe events to project.
+                    let new_cursor = finality.safe_commit_ledger(result.latest_ledger).saturating_add(1);
                     if new_cursor > cursor {
                         cursor = new_cursor;
                         crate::db::save_checkpoint(&db, STATE_KEY, cursor).await.ok();

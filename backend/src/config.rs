@@ -863,6 +863,8 @@ pub struct Config {
     pub jwt_key_version: u64,
     /// Maximum number of Stellar events processed per indexer batch (default `500`).
     pub indexer_max_batch_size: usize,
+    /// Number of ledgers to wait behind chain head before projecting (#434).
+    pub indexer_finality_lag_ledgers: u64,
     /// Deployment environment name (e.g. `"production"`, `"staging"`, `"development"`).
     ///
     /// Read from `PREDIFI_APP_ENV`. When set to `"production"`, additional
@@ -1101,6 +1103,12 @@ impl Config {
             DEFAULT_INDEXER_MAX_BATCH_SIZE,
         )?;
 
+        let indexer_finality_lag_ledgers = get_u64(
+            vars,
+            "PREDIFI_INDEXER_FINALITY_LAG_LEDGERS",
+            1,
+        )?;
+
         // Parse WebSocket allowed origins (optional, defaults to empty for permissive mode)
         let allowed_ws_origins = parse_ws_origins(vars)?;
 
@@ -1303,6 +1311,7 @@ impl Config {
             secret_key,
             jwt_key_version,
             indexer_max_batch_size,
+            indexer_finality_lag_ledgers,
             app_env,
             allowed_ws_origins,
             abuse_quota_market_create_per_window,
@@ -1945,6 +1954,7 @@ impl Config {
             secret_key: String::from(DEFAULT_SECRET_KEY),
             jwt_key_version: 0,
             indexer_max_batch_size: DEFAULT_INDEXER_MAX_BATCH_SIZE,
+            indexer_finality_lag_ledgers: 1,
             app_env: String::from(DEFAULT_APP_ENV),
             allowed_ws_origins: Vec::new(), // Empty for permissive mode in tests
             abuse_quota_market_create_per_window: DEFAULT_ABUSE_QUOTA_MARKET_CREATE_PER_WINDOW,

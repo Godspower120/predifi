@@ -15,6 +15,8 @@ use tokio::time::interval;
 use tracing::{error, info, instrument, warn};
 
 use crate::event_identity::{self, EventIdentity, MissingIdentity};
+use crate::indexer_policy::FinalityPolicy;
+use crate::indexer_ops::QuarantinedEvent;
 use crate::load_shed::{self, HealthSignal, LoadShedder, WorkClass};
 use crate::metrics::Metrics;
 use crate::redis_cache::RedisCache;
@@ -486,6 +488,7 @@ pub fn spawn(
     timeout: Duration,
     max_batch_size: usize,
 ) -> JoinHandle<()> {
+    let finality = crate::indexer_policy::FinalityPolicy::from_env();
     crate::tracing_context::spawn_worker("stellar_listener", async move {
         run_worker(
             rpc_url,
@@ -496,6 +499,7 @@ pub fn spawn(
             metrics,
             timeout,
             max_batch_size,
+            finality,
         )
         .await;
     })
@@ -534,6 +538,7 @@ pub async fn run_worker(
     metrics: Option<Arc<Metrics>>,
     timeout: Duration,
     max_batch_size: usize,
+    finality: crate::indexer_policy::FinalityPolicy,
 ) {
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -618,6 +623,22 @@ pub async fn run_worker(
                         "stellar events received"
                     );
 
+                    // #434: apply explicit finality policy before projection.
+                    let safe_head = finality.safe_commit_ledger(result.latest_ledger);
+                    let (safe_events, pending_events): (Vec<_>, Vec<_>) = events
+                        .into_iter()
+                        .partition(|e| finality.evaluate(e.ledger, result.latest_ledger) == crate::indexer_policy::FinalityState::Safe);
+                    if !pending_events.is_empty() {
+                        info!(
+                            pending = pending_events.len(),
+                            safe_head,
+                            network_head = result.latest_ledger,
+                            confirmation_lag_ledgers = finality.confirmation_lag_ledgers,
+                            "deferring events inside finality window"
+                        );
+                    }
+                    let events = safe_events;
+
                     let mut all_chunks_succeeded = true;
                     let chunks: Vec<_> = events.chunks(batch_size).collect();
                     let total_chunks = chunks.len();
@@ -627,9 +648,10 @@ pub async fn run_worker(
                         let is_last = idx + 1 == total_chunks;
                         let chunk_max_ledger = chunk.iter().map(|e| e.ledger).max().unwrap_or(cursor);
                         let next_checkpoint = if is_last {
-                            result.latest_ledger + 1
+                            // Never advance checkpoint past the safe/finality boundary.
+                            safe_head.saturating_add(1).min(result.latest_ledger + 1)
                         } else {
-                            (chunk_max_ledger + 1).min(result.latest_ledger + 1)
+                            (chunk_max_ledger + 1).min(safe_head.saturating_add(1))
                         };
 
                         match commit_event_batch_atomic(
@@ -713,7 +735,8 @@ pub async fn run_worker(
                             "delivery contained only duplicate event identities; nothing to project"
                         );
                     }
-                    let new_cursor = result.latest_ledger + 1;
+                    // Respect finality boundary even when there are no safe events to project.
+                    let new_cursor = finality.safe_commit_ledger(result.latest_ledger).saturating_add(1);
                     if new_cursor > cursor {
                         cursor = new_cursor;
                         crate::db::save_checkpoint(&db, STATE_KEY, cursor).await.ok();
@@ -843,37 +866,70 @@ pub async fn commit_event_batch_atomic(
                 trace_context: None,
             };
 
-            if topic_matches("pool_created") {
-                apply_pool_created_event_tx(&mut tx, event).await?;
-                summary.pool_created = true;
-                processed_jobs.push(job);
+            let handled: Result<(), String> = if topic_matches("pool_created") {
+                apply_pool_created_event_tx(&mut tx, event).await.map(|_| {
+                    summary.pool_created = true;
+                })
             } else if topic_matches("prediction_placed") {
-                let pred = apply_prediction_placed_event_tx(&mut tx, event).await?;
-                parsed_predictions.push(pred);
-                summary.predictions += 1;
-                processed_jobs.push(job);
+                apply_prediction_placed_event_tx(&mut tx, event).await.map(|pred| {
+                    parsed_predictions.push(pred);
+                    summary.predictions += 1;
+                })
             } else if topic_matches("pool_resolved") {
-                apply_pool_resolved_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_pool_resolved_event_tx(&mut tx, event).await
             } else if topic_matches("pool_canceled") {
-                apply_pool_canceled_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_pool_canceled_event_tx(&mut tx, event).await
             } else if topic_matches("referral_paid") {
-                let ev = parse_referral_paid_event(event)?;
-                referral_events.push(ev);
-                processed_jobs.push(job);
+                parse_referral_paid_event(event).map(|ev| {
+                    referral_events.push(ev);
+                })
             } else if topic_matches("claim_expired") {
-                apply_claim_expired_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_claim_expired_event_tx(&mut tx, event).await
             } else if topic_matches("unclaimed_funds_swept") {
-                apply_unclaimed_funds_swept_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_unclaimed_funds_swept_event_tx(&mut tx, event).await
             } else if topic_matches("emergency_canceled") {
-                apply_emergency_canceled_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_emergency_canceled_event_tx(&mut tx, event).await
             } else if topic_matches("compensation_paid") {
-                apply_compensation_paid_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_compensation_paid_event_tx(&mut tx, event).await
+            } else {
+                Ok(())
+            };
+
+            match handled {
+                Ok(()) => {
+                    if topic_matches("pool_created")
+                        || topic_matches("prediction_placed")
+                        || topic_matches("pool_resolved")
+                        || topic_matches("pool_canceled")
+                        || topic_matches("referral_paid")
+                        || topic_matches("claim_expired")
+                        || topic_matches("unclaimed_funds_swept")
+                        || topic_matches("emergency_canceled")
+                        || topic_matches("compensation_paid")
+                    {
+                        processed_jobs.push(job);
+                    }
+                }
+                Err(err) => {
+                    // #440: quarantine malformed event without blocking batch
+                    warn!(
+                        id = %event.id,
+                        ledger = event.ledger,
+                        error = %err,
+                        "quarantining malformed event; continuing batch"
+                    );
+                    if let Some(metrics) = metrics {
+                        metrics.record_indexer_decode_error();
+                    }
+                    crate::indexer_ops::quarantine_event(crate::indexer_policy::QuarantinedEvent {
+                        provider: network.to_string(),
+                        ledger: event.ledger,
+                        event_id: identity_key.clone(),
+                        reason: err,
+                        payload: event.data.as_ref().map(|d| d.to_string()).unwrap_or_default(),
+                    });
+                    summary.quarantined_events += 1;
+                }
             }
         }
     }

@@ -52,6 +52,10 @@ pub mod trace_propagation;
 pub mod tracing_context;
 pub mod validated_types;
 pub mod worker;
+pub mod indexer_policy;
+pub mod indexer_ops;
+pub mod indexer_reconciliation;
+pub mod indexer_ops;
 pub mod ws;
 
 use crate::config::Config;

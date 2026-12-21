@@ -11,11 +11,20 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./wallet": {
+      "types": "./dist/wallet/index.d.ts",
+      "import": "./dist/wallet/index.js"
+    },
+    "./manifest": {
+      "types": "./dist/manifest.d.ts",
+      "import": "./dist/manifest.js"
     }
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "release-manifest.json"
   ],
   "engines": {
     "node": ">=18"
@@ -25,7 +34,11 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "examples:typecheck": "tsc -p tsconfig.examples.json",
     "test": "npm run build && node --test tests/client.test.mjs",
-    "prepublishOnly": "npm run build"
+    "test:conformance": "npm run build && node --test tests/wallet-conformance.test.mjs",
+    "test:all": "npm run build && node --test tests/client.test.mjs tests/wallet-conformance.test.mjs",
+    "manifest:generate": "node scripts/generate-release-manifest.mjs",
+    "manifest:verify": "node scripts/verify-release-manifest.mjs",
+    "prepublishOnly": "npm run build && npm run manifest:generate"
   },
   "devDependencies": {
     "typescript": "^5.6.3"

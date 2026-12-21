@@ -30,6 +30,18 @@ normative reference for its area and includes reproducible validation commands):
 - [416 — Contract capability registry](416-capability-registry.md)
   (versioned registry schema, artifact-hash mismatch rejection, compatibility
   policy).
+- [470 — Capability-aware wallet adapter interfaces](470-wallet-adapter-interfaces.md)
+  (standardized identity, network, signing, simulation, and unsupported
+  operations; conformance tests for safety checks).
+- [471 — Versioned client release manifest](471-client-release-manifest.md)
+  (package versions, supported API/contract ranges, schema revisions, and
+  hashes; historical manifests retained for reproducibility).
+- [476 — Long-duration indexer replay soak test](476-indexer-replay-soak.md)
+  (multi-day replay under concurrent reads and restarts; checkpoint
+  monotonicity, no loss, stable memory, recovery).
+- [478 — Rust undefined-behavior and concurrency analysis jobs](478-rust-ub-concurrency-analysis.md)
+  (pinned Miri/sanitizer jobs with bounded runtime and explicit coverage
+  exclusions).
 
 Creator bonds, per-market protocol revenue accounting, and end-to-end request
 deadlines are specified in
@@ -192,6 +204,122 @@ amount formatting, and any API field that renders a human-readable amount.
 - Operator documentation describing the fallback display behaviour and how a
   metadata change is detected.
 
+### #470 — Capability-aware wallet adapter interfaces
+
+**Status:** implementation-ready once the conformance tests below exist.
+
+**Affected boundaries:** the SDK wallet adapter trait surface (identity,
+network, signing, simulation, and unsupported-operation reporting), the
+backend/frontend callers that consume adapters, and the SDK conformance test
+suite.
+
+**Requirements:**
+
+- Every adapter exposes a stable **identity** (adapter name and version) and
+  the **network** it targets (passphrase and network id). Callers must never
+  infer the network from the RPC URL.
+- **Signing** and **simulation** are separate capabilities. An adapter that can
+  sign but cannot simulate must report simulation as unsupported rather than
+  returning a fabricated result.
+- **Unsupported operations** are reported explicitly through a typed
+  "unsupported" error carrying the operation name and adapter identity — never
+  as a generic failure, a silent no-op, or a panic.
+- Capability discovery is read-only and deterministic: the same adapter
+  reports the same capabilities for the lifetime of the process.
+- Adapters must not log, persist, or transmit signing material; the interface
+  accepts a signing request and returns a signed payload or a typed error.
+
+**Conformance tests required in the PR:**
+
+- A shared conformance suite run against every adapter implementation,
+  asserting: identity and network are reported; unsupported operations return
+  the typed unsupported error (not a panic or generic error); simulation
+  results are never fabricated; and signing requests for a mismatched network
+  are rejected before any signing material is touched.
+- Negative cases: an adapter that claims a capability it does not implement
+  fails conformance.
+
+### #471 — Versioned client release manifest
+
+**Status:** implementation-ready once the manifest tests below exist.
+
+**Affected boundaries:** the SDK release artifacts, the published manifest
+document, and any consumer that pins SDK versions or validates contract
+compatibility.
+
+**Requirements:**
+
+- Each client release publishes a **manifest** recording: package versions,
+  the supported API range, the supported contract interface range, schema
+  revisions, and content hashes of the release artifacts.
+- Manifests are **immutable and retained historically** so any past release can
+  be reproduced and verified; a new release adds a manifest and never rewrites
+  an existing one.
+- Consumers validate the manifest against the deployed contract's capability
+  registry ([416](416-capability-registry.md)) and fail closed on a mismatch.
+- The manifest contains no secrets and no live-network identifiers.
+
+**Validation evidence required in the PR:**
+
+- Tests asserting: a manifest round-trips through the parser; a manifest with a
+  missing required field or a hash that does not match the artifact is
+  rejected; and a historical manifest remains parseable after a newer release
+  is added.
+- A reproducible local run of the manifest validation command with output
+  recorded in the PR description.
+
+### #476 — Long-duration indexer replay soak test
+
+**Status:** implementation-ready once the soak harness below exists.
+
+**Affected boundaries:** the backend indexer's event ingestion and checkpoint
+storage, and the CI/nightly job that runs the soak.
+
+**Requirements:**
+
+- The soak replays **multi-day** event streams (synthetic or recorded fixtures,
+  never live-network data) while concurrent readers query indexed state and the
+  indexer is restarted mid-replay.
+- Assertions: checkpoints are **monotonic** (never move backwards across
+  restarts), **no events are lost or double-applied**, memory stays within a
+  documented bound over the run, and the indexer **recovers** to the correct
+  checkpoint after each restart.
+- The soak is bounded in runtime and runs on a schedule (nightly), not on every
+  pull request; a short-duration variant may run per PR.
+
+**Validation evidence required in the PR:**
+
+- The soak harness with the assertions above, plus a recorded short-duration
+  run (commands and output) in the PR description.
+- Documentation of the memory bound and the restart schedule used by the
+  nightly job.
+
+### #478 — Rust undefined-behavior and concurrency analysis jobs
+
+**Status:** implementation-ready once the jobs below are pinned and documented.
+
+**Affected boundaries:** the Rust crates in `contracts/` and `backend/`, and
+the CI workflow that runs the analysis jobs.
+
+**Requirements:**
+
+- Run focused **Miri** and/or sanitizer (e.g. ThreadSanitizer/AddressSanitizer)
+  jobs with **pinned toolchain versions**, a **bounded runtime**, and
+  **explicit coverage exclusions** documented in the workflow.
+- Exclusions must be justified (e.g. crates that cannot run under Miri due to
+  FFI or unsupported syscalls) and listed in the job configuration, not
+  silently skipped.
+- Jobs are reproducible locally with the same pinned toolchain; failures block
+  merge for the covered crates.
+
+**Validation evidence required in the PR:**
+
+- The workflow/job definitions with pinned versions, runtime bounds, and the
+  exclusion list.
+- A reproducible local run of the analysis command(s) with output recorded in
+  the PR description, and confirmation that no live-network access or
+  production secrets are involved.
+
 ### Reproducible validation commands
 
 Run from the repository root; record the exact commands and their output in
@@ -207,6 +335,19 @@ cargo test --manifest-path backend/Cargo.toml contract
 # Formatting and lint gates
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
+
+# #470 — wallet adapter conformance suite
+cargo test --manifest-path sdk/Cargo.toml wallet_adapter_conformance
+
+# #471 — client release manifest validation
+cargo test --manifest-path sdk/Cargo.toml release_manifest
+
+# #476 — short-duration indexer replay soak (nightly runs the multi-day variant)
+cargo test --manifest-path backend/Cargo.toml indexer_replay_soak -- --ignored
+
+# #478 — pinned UB/concurrency analysis (see workflow for the exclusion list)
+cargo +nightly miri test --manifest-path contracts/Cargo.toml
+RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test --manifest-path backend/Cargo.toml --target x86_64-unknown-linux-gnu
 ```
 
 Evidence is not accepted if it was produced against a live network, if it

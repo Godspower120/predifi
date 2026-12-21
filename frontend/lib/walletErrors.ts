@@ -13,6 +13,7 @@ export type WalletErrorCode =
   | "INSUFFICIENT_BALANCE"
   | "STALE_SEQUENCE"
   | "INTENT_MISMATCH"
+  | "UNSUPPORTED_OPERATION"
   | "UNKNOWN";
 
 export interface WalletError {
@@ -89,6 +90,13 @@ const WALLET_ERRORS: Record<
       "The transaction details changed after you reviewed them. Signing was blocked to protect you.",
     recoveryAction:
       "Review the updated transaction details and confirm again.",
+  },
+  UNSUPPORTED_OPERATION: {
+    title: "Operation not supported",
+    message:
+      "Your connected wallet does not support this operation (for example transaction signing or simulation).",
+    recoveryAction:
+      "Connect a wallet that supports this capability, or use a different action.",
   },
 };
 
@@ -246,6 +254,21 @@ export function classifyWalletError(err: unknown): WalletError {
   // Stale / bad account sequence (Stellar `tx_bad_seq`).
   if (isStaleSequenceError(err)) {
     return makeWalletError("STALE_SEQUENCE", err);
+  }
+
+  // Capability-gated / unsupported operation (SDK capability model).
+  if (
+    code === "UNSUPPORTED_OPERATION" ||
+    code === "CAPABILITY_UNSUPPORTED" ||
+    code === "NOT_SUPPORTED" ||
+    message.includes("unsupported operation") ||
+    message.includes("operation not supported") ||
+    message.includes("not supported by wallet") ||
+    message.includes("capability not supported") ||
+    message.includes("unsupported capability") ||
+    message.includes("method not supported")
+  ) {
+    return makeWalletError("UNSUPPORTED_OPERATION", err);
   }
 
   // Timeout

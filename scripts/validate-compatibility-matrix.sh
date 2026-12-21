@@ -9,14 +9,17 @@ if [[ ! -f "${MATRIX_FILE}" ]]; then
 fi
 
 REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python3 - "${MATRIX_FILE}" "${REPOSITORY_ROOT}" <<'PY'
+MANIFEST_DIR="${2:-${REPOSITORY_ROOT}/release-manifests}"
+python3 - "${MATRIX_FILE}" "${REPOSITORY_ROOT}" "${MANIFEST_DIR}" <<'PY'
 from pathlib import Path
+import json
 import re
 import sys
 from urllib.parse import urldefrag
 
 matrix = Path(sys.argv[1]).resolve()
 repository = Path(sys.argv[2]).resolve()
+manifest_dir = Path(sys.argv[3]).resolve()
 lines = matrix.read_text(encoding="utf-8").splitlines()
 headers = []
 errors = []
@@ -26,6 +29,102 @@ found_capability_registry = False
 registry_version = None
 registry_features = set()
 registry_limits = set()
+registry_api_range = None
+registry_schema_revision = None
+manifest_checked = 0
+manifest_versions = set()
+manifest_history = {}
+manifest_errors = []
+
+SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+RANGE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)\s*-\s*v?(\d+)\.(\d+)\.(\d+)$")
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def parse_semver(value):
+    match = SEMVER.match(str(value).strip())
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def parse_range(value):
+    match = RANGE.match(str(value).strip())
+    if not match:
+        return None
+    low = tuple(int(part) for part in match.groups()[:3])
+    high = tuple(int(part) for part in match.groups()[3:])
+    if low > high:
+        return None
+    return low, high
+
+
+def in_range(version, bounds):
+    low, high = bounds
+    return low <= version <= high
+
+
+def load_manifests(directory):
+    """Load every versioned client release manifest under ``directory``.
+
+    Manifests live at ``<directory>/<version>.json`` (or nested by version) and
+    must declare the package version, supported API/contract range, schema
+    revision, and artifact hashes. Historical manifests are retained so a
+    released version can always be reproduced.
+    """
+    if not directory.is_dir():
+        manifest_errors.append(f"release manifest directory not found: {directory}")
+        return {}
+
+    manifests = {}
+    for path in sorted(directory.rglob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            manifest_errors.append(f"{path}: unable to parse manifest ({exc})")
+            continue
+        if not isinstance(data, dict):
+            manifest_errors.append(f"{path}: manifest must be a JSON object")
+            continue
+
+        version = parse_semver(data.get("version", ""))
+        if version is None:
+            manifest_errors.append(f"{path}: manifest must declare a semver 'version'")
+            continue
+
+        api_range = parse_range(data.get("supportedApiRange", ""))
+        if api_range is None:
+            manifest_errors.append(
+                f"{path}: manifest must declare a 'supportedApiRange' of the form 'x.y.z - a.b.c'"
+            )
+            continue
+
+        schema_revision = data.get("schemaRevision")
+        if not isinstance(schema_revision, int) or isinstance(schema_revision, bool) or schema_revision < 0:
+            manifest_errors.append(f"{path}: manifest must declare an integer 'schemaRevision'")
+            continue
+
+        hashes = data.get("hashes")
+        if not isinstance(hashes, dict) or not hashes:
+            manifest_errors.append(f"{path}: manifest must declare a non-empty 'hashes' object")
+            continue
+        for name, digest in hashes.items():
+            if not isinstance(digest, str) or not SHA256.match(digest.strip().lower()):
+                manifest_errors.append(f"{path}: hash for '{name}' must be a sha256 hex digest")
+                continue
+
+        if version in manifests:
+            manifest_errors.append(f"{path}: duplicate manifest for version {data.get('version')}")
+            continue
+
+        manifests[version] = {
+            "path": path,
+            "version": data.get("version"),
+            "apiRange": api_range,
+            "schemaRevision": schema_revision,
+            "hashes": hashes,
+        }
+    return manifests
 
 def cells(line):
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
@@ -99,6 +198,14 @@ registry_heading = re.compile(r"^#{1,6}\s+.*capability\s+registry", re.IGNORECAS
 version_pattern = re.compile(r"capability\s+registry\s+version\s*[:=]\s*`?v?(\d+\.\d+\.\d+)`?", re.IGNORECASE)
 feature_pattern = re.compile(r"^\s*[-*]\s*`?([a-z][a-z0-9_]*\.[a-z0-9_.]+)`?\s*[:=-]", re.IGNORECASE)
 limit_pattern = re.compile(r"^\s*[-*]\s*`?([a-z][a-z0-9_]*\.[a-z0-9_.]+)`?\s*[:=-]\s*`?\d+", re.IGNORECASE)
+api_range_pattern = re.compile(
+    r"supported\s+api\s+range\s*[:=]\s*`?v?(\d+\.\d+\.\d+)\s*-\s*v?(\d+\.\d+\.\d+)`?",
+    re.IGNORECASE,
+)
+schema_revision_pattern = re.compile(
+    r"schema\s+revision\s*[:=]\s*`?(\d+)`?",
+    re.IGNORECASE,
+)
 
 in_registry_section = False
 for line in lines:
@@ -114,6 +221,18 @@ for line in lines:
     version_match = version_pattern.search(line)
     if version_match:
         registry_version = version_match.group(1)
+        continue
+
+    api_range_match = api_range_pattern.search(line)
+    if api_range_match:
+        registry_api_range = parse_range(
+            f"{api_range_match.group(1)} - {api_range_match.group(2)}"
+        )
+        continue
+
+    schema_revision_match = schema_revision_pattern.search(line)
+    if schema_revision_match:
+        registry_schema_revision = int(schema_revision_match.group(1))
         continue
 
     feature_match = feature_pattern.match(line)
@@ -140,6 +259,55 @@ if not found_evidence_table:
 elif checked == 0:
     errors.append("no supported or deprecated compatibility entries were checked")
 
+if found_capability_registry:
+    if registry_api_range is None:
+        errors.append(
+            "capability registry section must declare a 'Supported API Range' of the form 'x.y.z - a.b.c'"
+        )
+    if registry_schema_revision is None:
+        errors.append("capability registry section must declare a 'Schema Revision'")
+
+# Cross-check versioned client release manifests against the declared ranges.
+manifests = load_manifests(manifest_dir)
+errors.extend(manifest_errors)
+
+if not manifests and not manifest_errors:
+    errors.append(f"no client release manifests were found in {manifest_dir}")
+
+for version, manifest in sorted(manifests.items()):
+    manifest_checked += 1
+    manifest_versions.add(version)
+    manifest_history.setdefault(manifest["schemaRevision"], []).append(version)
+
+    if registry_api_range is not None and not in_range(version, registry_api_range):
+        errors.append(
+            f"{manifest['path']}: version {manifest['version']} is outside the supported API range "
+            f"{registry_api_range[0][0]}.{registry_api_range[0][1]}.{registry_api_range[0][2]} - "
+            f"{registry_api_range[1][0]}.{registry_api_range[1][1]}.{registry_api_range[1][2]}"
+        )
+
+    if registry_schema_revision is not None and manifest["schemaRevision"] > registry_schema_revision:
+        errors.append(
+            f"{manifest['path']}: schema revision {manifest['schemaRevision']} exceeds the "
+            f"declared schema revision {registry_schema_revision}"
+        )
+
+    # Historical manifests must be retained: every released version needs a
+    # manifest so older clients remain reproducible.
+    expected_name = f"{manifest['version']}.json"
+    if manifest["path"].name != expected_name:
+        errors.append(
+            f"{manifest['path']}: manifest filename must match its version ({expected_name})"
+        )
+
+if manifest_checked and registry_api_range is not None:
+    latest = max(manifests)
+    if not in_range(latest, registry_api_range):
+        errors.append(
+            f"latest manifest version {manifests[latest]['version']} is not covered by the "
+            "supported API range"
+        )
+
 if errors:
     print("Compatibility matrix validation failed:")
     for error in errors:
@@ -150,6 +318,8 @@ print(
     "Compatibility matrix validation passed "
     f"({checked} supported/deprecated entries, "
     f"capability registry v{registry_version}, "
-    f"{len(registry_features)} feature flags, {len(registry_limits)} limits)."
+    f"{len(registry_features)} feature flags, {len(registry_limits)} limits, "
+    f"{manifest_checked} release manifests across "
+    f"{len(manifest_history)} schema revisions)."
 )
 PY

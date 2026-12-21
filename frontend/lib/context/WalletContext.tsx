@@ -44,6 +44,14 @@ import {
 } from "@/lib/hooks/useWalletConnection";
 import { removePersistedStellarTransaction } from "@/lib/stellar/pendingTransactions";
 import { useDemoMode } from "@/lib/context/DemoModeContext";
+import {
+  getWalletAdapter,
+  type WalletAdapter,
+  type WalletCapabilities,
+  type WalletOperation,
+  type WalletSignResult,
+} from "@/lib/wallet/adapter";
+import { WalletCapabilityError } from "@/lib/wallet/errors";
 
 // ── Context ───────────────────────────────────────────────────────────────────
 
@@ -66,6 +74,21 @@ export interface WalletContextValue extends WalletConnectionState {
    * wallet signatures when this is false; `connect` is also refused.
    */
   signingAllowed: boolean;
+  /**
+   * Capability descriptor for the currently active wallet adapter. Consumers
+   * must consult this (or `supports`) before offering an operation so
+   * unsupported operations are rejected before any extension call.
+   */
+  capabilities: WalletCapabilities;
+  /** True when the active adapter advertises support for `operation`. */
+  supports: (operation: WalletOperation) => boolean;
+  /**
+   * Sign a transaction through the active adapter. Rejects with a
+   * WalletCapabilityError when signing is unsupported (demo mode, no wallet,
+   * or adapter lacks the capability) — never calls the extension in that case.
+   */
+  signTransaction: (xdr: string) => Promise<WalletSignResult>;
+  /**
    * Explicitly selected read-only wallet addresses used for the aggregated
    * portfolio view. These are NEVER used for signing — every mutation must
    * go through the active signing wallet (`address`).
@@ -117,6 +140,37 @@ export function WalletProvider({ children }: { children: ReactNode }) {
 
   // Demo mode is strictly read-only: no wallet extension calls, no signing.
   const signingAllowed = !isDemoMode;
+
+  // Resolve the capability-aware adapter for the active wallet. When no
+  // wallet is connected (or the adapter is unknown) this returns a
+  // capability-less adapter so unsupported operations fail fast.
+  const adapter: WalletAdapter = useMemo(
+    () => getWalletAdapter(wallet.walletId ?? null),
+    [wallet.walletId],
+  );
+
+  const capabilities = useMemo<WalletCapabilities>(
+    () => (signingAllowed ? adapter.capabilities : { ...adapter.capabilities, signTransaction: false }),
+    [adapter, signingAllowed],
+  );
+
+  const supports = useCallback(
+    (operation: WalletOperation) => {
+      switch (operation) {
+        case "connect":
+          return signingAllowed && adapter.capabilities.connect;
+        case "signTransaction":
+          return signingAllowed && adapter.capabilities.signTransaction;
+        case "signMessage":
+          return signingAllowed && adapter.capabilities.signMessage;
+        case "simulate":
+          return adapter.capabilities.simulate;
+        default:
+          return false;
+      }
+    },
+    [adapter, signingAllowed],
+  );
 
   // Identity = network + address. `null` when no wallet is connected.
   const identityKey = wallet.identityKey;
@@ -218,13 +272,44 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   }, [identityKey, wallet.address, mutate]);
 
   // Refuse wallet connection while demo mode is active so no extension call
-  // is ever made from demo state.
+  // is ever made from demo state. Also refuse when the adapter does not
+  // advertise connect support.
   const connect = useCallback(() => {
     if (!signingAllowed) {
       return;
     }
+    if (!adapter.capabilities.connect) {
+      return;
+    }
     wallet.connect();
-  }, [signingAllowed, wallet]);
+  }, [signingAllowed, adapter, wallet]);
+
+  // Route signing through the capability-aware adapter. Unsupported
+  // operations are rejected before any extension call is made.
+  const signTransaction = useCallback(
+    async (xdr: string): Promise<WalletSignResult> => {
+      if (!signingAllowed) {
+        throw new WalletCapabilityError(
+          "signTransaction",
+          "Signing is disabled while demo mode is active.",
+        );
+      }
+      if (wallet.address === null) {
+        throw new WalletCapabilityError(
+          "signTransaction",
+          "No active signing wallet connected.",
+        );
+      }
+      if (!adapter.capabilities.signTransaction) {
+        throw new WalletCapabilityError(
+          "signTransaction",
+          `Wallet adapter "${adapter.id}" does not support transaction signing.`,
+        );
+      }
+      return adapter.signTransaction(xdr, wallet.address);
+    },
+    [signingAllowed, adapter, wallet.address],
+  );
 
   // Wrap disconnect to also clear the cache immediately on user action,
   // without waiting for the useEffect to run on the next render cycle.
@@ -252,6 +337,9 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       clearError: wallet.clearError,
       identityKey,
       generation,
+      capabilities,
+      supports,
+      signTransaction,
       readOnlyAddresses,
       addReadOnlyAddress,
       removeReadOnlyAddress,
@@ -271,6 +359,9 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       wallet.clearError,
       identityKey,
       generation,
+      capabilities,
+      supports,
+      signTransaction,
       readOnlyAddresses,
       addReadOnlyAddress,
       removeReadOnlyAddress,
@@ -370,7 +461,20 @@ export function useWalletSigningAllowed(): boolean {
   const { signingAllowed } = useWallet();
   return signingAllowed;
 }
+
+/**
+ * useWalletCapabilities — returns the active adapter's capability descriptor
+ * and a `supports` predicate. Use this to hide or disable unsupported actions
+ * before invoking them.
+ */
+export function useWalletCapabilities(): {
+  capabilities: WalletCapabilities;
+  supports: (operation: WalletOperation) => boolean;
+} {
+  const { capabilities, supports } = useWallet();
+  return { capabilities, supports };
 }
 
 // Re-export the state type so consumers don't need to import from the hook.
 export type { WalletConnectionState };
+export type { WalletCapabilities, WalletOperation, WalletSignResult };

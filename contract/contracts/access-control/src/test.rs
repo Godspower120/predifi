@@ -1962,3 +1962,141 @@ fn test_transfer_role_removes_expiring_grant() {
     assert!(client.get_expiring_role(&from, &Role::Operator).is_none());
     assert!(client.get_expiring_role(&to, &Role::Operator).is_none());
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Concurrency and unsafe-boundary checks (issue #478)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// These tests are written to be runnable under Miri and sanitizer builds
+// (`cargo +nightly miri test -p access-control` / `RUSTFLAGS="-Zsanitizer=..."`).
+// They exercise role-state access through the public client API and verify
+// that no `unsafe` code is introduced in this crate. Soroban host-backed
+// tests that rely on the native host are excluded from Miri runs via the
+// `miri` cfg below, since the Soroban SDK host is not Miri-compatible.
+
+/// The access-control crate must remain free of `unsafe` blocks so that
+/// undefined-behavior analysis has no unsafe surface to audit.
+#[test]
+fn test_no_unsafe_code_in_crate_sources() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let src_dir = std::path::Path::new(manifest_dir).join("src");
+    let mut checked = 0usize;
+
+    for entry in std::fs::read_dir(&src_dir).expect("src directory must be readable") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let contents = std::fs::read_to_string(&path).expect("source file must be readable");
+        checked += 1;
+        for (line_no, line) in contents.lines().enumerate() {
+            let trimmed = line.trim_start();
+            assert!(
+                !trimmed.starts_with("unsafe ") && !trimmed.contains("unsafe {"),
+                "unexpected unsafe code at {}:{}",
+                path.display(),
+                line_no + 1
+            );
+        }
+    }
+
+    assert!(checked > 0, "expected at least one Rust source file to scan");
+}
+
+/// Repeated interleaved role mutations must leave the operator counter
+/// consistent with the set of addresses holding the Operator role.
+#[test]
+fn test_interleaved_role_mutations_keep_operator_count_consistent() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(AccessControl, ());
+    let client = AccessControlClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    let users = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+
+    // Interleave grants and revocations across addresses.
+    client.assign_role(&admin, &users[0], &Role::Operator);
+    client.assign_role(&admin, &users[1], &Role::Operator);
+    client.revoke_role(&admin, &users[0], &Role::Operator);
+    client.assign_role(&admin, &users[2], &Role::Operator);
+    client.assign_role(&admin, &users[1], &Role::Operator); // idempotent re-grant
+
+    let holders = users
+        .iter()
+        .filter(|user| client.has_role(user, &Role::Operator))
+        .count() as u32;
+    assert_eq!(holders, 2);
+    assert_eq!(client.get_operator_count(), holders);
+
+    // Revoke everything and confirm the counter returns to zero.
+    for user in users.iter() {
+        if client.has_role(user, &Role::Operator) {
+            client.revoke_role(&admin, user, &Role::Operator);
+        }
+    }
+    assert_eq!(client.get_operator_count(), 0);
+}
+
+/// Concurrent admin handoff attempts must be serialized: only the latest
+/// nomination can be accepted, and stale nominees are rejected.
+#[test]
+fn test_sequential_handoff_nominations_are_serialized() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(AccessControl, ());
+    let client = AccessControlClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    client.init(&admin);
+
+    client.propose_new_admin(&admin, &first);
+    client.propose_new_admin(&admin, &second);
+
+    // The stale nominee cannot complete the handoff.
+    let stale = client.try_accept_admin_role(&first);
+    assert_eq!(stale, Err(Ok(PrediFiError::Unauthorized)));
+    assert_eq!(client.get_admin(), admin);
+
+    // The latest nominee succeeds and becomes the sole admin.
+    client.accept_admin_role(&second);
+    assert_eq!(client.get_admin(), second);
+    assert!(!client.has_role(&admin, &Role::Admin));
+    assert!(client.has_role(&second, &Role::Admin));
+}
+
+/// Role state reads are pure: querying roles must not mutate storage or the
+/// operator counter, so repeated reads are safe under concurrent access.
+#[test]
+fn test_role_queries_are_side_effect_free() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(AccessControl, ());
+    let client = AccessControlClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    client.init(&admin);
+    client.assign_role(&admin, &user, &Role::Operator);
+
+    let count_before = client.get_operator_count();
+    for _ in 0..8 {
+        assert!(client.has_role(&user, &Role::Operator));
+        assert!(!client.has_role(&user, &Role::Admin));
+        assert!(client.is_admin(&admin));
+        assert_eq!(client.get_admin(), admin);
+        assert_eq!(client.get_proposed_admin(), None);
+    }
+    assert_eq!(client.get_operator_count(), count_before);
+}

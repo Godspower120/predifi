@@ -15,6 +15,8 @@ use tokio::time::interval;
 use tracing::{error, info, instrument, warn};
 
 use crate::event_identity::{self, EventIdentity, MissingIdentity};
+use crate::indexer_policy::FinalityPolicy;
+use crate::indexer_ops::QuarantinedEvent;
 use crate::load_shed::{self, HealthSignal, LoadShedder, WorkClass};
 use crate::metrics::Metrics;
 use crate::redis_cache::RedisCache;
@@ -864,37 +866,70 @@ pub async fn commit_event_batch_atomic(
                 trace_context: None,
             };
 
-            if topic_matches("pool_created") {
-                apply_pool_created_event_tx(&mut tx, event).await?;
-                summary.pool_created = true;
-                processed_jobs.push(job);
+            let handled: Result<(), String> = if topic_matches("pool_created") {
+                apply_pool_created_event_tx(&mut tx, event).await.map(|_| {
+                    summary.pool_created = true;
+                })
             } else if topic_matches("prediction_placed") {
-                let pred = apply_prediction_placed_event_tx(&mut tx, event).await?;
-                parsed_predictions.push(pred);
-                summary.predictions += 1;
-                processed_jobs.push(job);
+                apply_prediction_placed_event_tx(&mut tx, event).await.map(|pred| {
+                    parsed_predictions.push(pred);
+                    summary.predictions += 1;
+                })
             } else if topic_matches("pool_resolved") {
-                apply_pool_resolved_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_pool_resolved_event_tx(&mut tx, event).await
             } else if topic_matches("pool_canceled") {
-                apply_pool_canceled_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_pool_canceled_event_tx(&mut tx, event).await
             } else if topic_matches("referral_paid") {
-                let ev = parse_referral_paid_event(event)?;
-                referral_events.push(ev);
-                processed_jobs.push(job);
+                parse_referral_paid_event(event).map(|ev| {
+                    referral_events.push(ev);
+                })
             } else if topic_matches("claim_expired") {
-                apply_claim_expired_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_claim_expired_event_tx(&mut tx, event).await
             } else if topic_matches("unclaimed_funds_swept") {
-                apply_unclaimed_funds_swept_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_unclaimed_funds_swept_event_tx(&mut tx, event).await
             } else if topic_matches("emergency_canceled") {
-                apply_emergency_canceled_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_emergency_canceled_event_tx(&mut tx, event).await
             } else if topic_matches("compensation_paid") {
-                apply_compensation_paid_event_tx(&mut tx, event).await?;
-                processed_jobs.push(job);
+                apply_compensation_paid_event_tx(&mut tx, event).await
+            } else {
+                Ok(())
+            };
+
+            match handled {
+                Ok(()) => {
+                    if topic_matches("pool_created")
+                        || topic_matches("prediction_placed")
+                        || topic_matches("pool_resolved")
+                        || topic_matches("pool_canceled")
+                        || topic_matches("referral_paid")
+                        || topic_matches("claim_expired")
+                        || topic_matches("unclaimed_funds_swept")
+                        || topic_matches("emergency_canceled")
+                        || topic_matches("compensation_paid")
+                    {
+                        processed_jobs.push(job);
+                    }
+                }
+                Err(err) => {
+                    // #440: quarantine malformed event without blocking batch
+                    warn!(
+                        id = %event.id,
+                        ledger = event.ledger,
+                        error = %err,
+                        "quarantining malformed event; continuing batch"
+                    );
+                    if let Some(metrics) = metrics {
+                        metrics.record_indexer_decode_error();
+                    }
+                    crate::indexer_ops::quarantine_event(crate::indexer_policy::QuarantinedEvent {
+                        provider: network.to_string(),
+                        ledger: event.ledger,
+                        event_id: identity_key.clone(),
+                        reason: err,
+                        payload: event.data.as_ref().map(|d| d.to_string()).unwrap_or_default(),
+                    });
+                    summary.quarantined_events += 1;
+                }
             }
         }
     }

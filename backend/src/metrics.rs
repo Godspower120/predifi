@@ -87,6 +87,16 @@ pub struct Metrics {
     /// Counter of enrichment work skipped due to load shedding, labelled by
     /// `kind` (`"ws_broadcast"` / `"cache_invalidate"`).
     pub indexer_enrichment_skipped_total: CounterVec,
+    /// Malformed chain events that failed decode/validation (#440).
+    pub indexer_decode_error_total: IntCounter,
+    /// Events quarantined for operator repair/replay (#440).
+    pub indexer_quarantined_events_total: IntCounter,
+    /// Quarantined events resolved after repair (#440).
+    pub indexer_quarantine_resolved_total: IntCounter,
+    /// RPC provider switch attempts/outcomes (#442).
+    pub indexer_provider_switch_total: IntCounterVec,
+    /// Reconciliation mismatches sampled between chain and DB (#441).
+    pub indexer_reconciliation_mismatch_total: IntCounter,
 
     // ── Core read budgets ────────────────────────────────────────────────────
     /// Histogram of end-to-end latency for core read endpoints, labelled by
@@ -627,6 +637,26 @@ impl Metrics {
         self.indexer_enrichment_skipped_total
             .with_label_values(&[kind])
             .inc();
+    }
+
+    /// Record a malformed event that was quarantined instead of blocking (#440).
+    pub fn record_indexer_decode_error(&self) {
+        self.indexer_decode_error_total.inc();
+        self.indexer_quarantined_events_total.inc();
+    }
+
+    pub fn record_indexer_quarantine_resolved(&self) {
+        self.indexer_quarantine_resolved_total.inc();
+    }
+
+    pub fn record_indexer_provider_switch(&self, from: &str, to: &str, outcome: &str) {
+        self.indexer_provider_switch_total
+            .with_label_values(&[from, to, outcome])
+            .inc();
+    }
+
+    pub fn record_indexer_reconciliation_mismatch(&self) {
+        self.indexer_reconciliation_mismatch_total.inc();
     }
 
     /// Record the outcome of a price-cache refresh attempt.

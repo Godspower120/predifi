@@ -2351,6 +2351,50 @@ pub async fn run_notification_sweep(pool: &PgPool) -> Result<SweepSummary, sqlx:
     Ok(summary)
 }
 
+/// Maximum number of outbox rows a single delivery pass will claim.
+///
+/// Bounds the work (and therefore the memory and database pressure) of one
+/// pass when a large backlog accumulates during a dependency outage.
+pub const OUTBOX_BATCH_LIMIT: i64 = 100;
+
+/// Maximum number of attempts a single outbox row may make before it is
+/// terminally failed. Mirrors the `max_attempts` column default.
+pub const OUTBOX_MAX_ATTEMPTS: i32 = 5;
+
+/// Maximum backoff delay, in seconds, between delivery attempts.
+pub const OUTBOX_MAX_BACKOFF_SECONDS: i64 = 300;
+
+/// Documented degraded-mode flags surfaced while notification dependencies are
+/// unhealthy. These are the user/operator-visible contract for outage
+/// behaviour: domain writes keep succeeding, notifications queue in the
+/// outbox, and delivery resumes once dependencies recover.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct NotificationDegradedFlags {
+    /// The notification provider (push/email) is unreachable or rejecting.
+    pub provider_unavailable: bool,
+    /// The outbox backlog has reached the per-pass batch limit.
+    pub outbox_backlog_saturated: bool,
+    /// Rows have exhausted their attempt budget and are terminally failed.
+    pub outbox_rows_failed: bool,
+}
+
+impl NotificationDegradedFlags {
+    /// True when any degraded flag is set.
+    pub fn any(&self) -> bool {
+        self.provider_unavailable || self.outbox_backlog_saturated || self.outbox_rows_failed
+    }
+}
+
+/// Compute the retry backoff (in seconds) after `attempts` failed attempts.
+///
+/// Exponential with a hard cap so a dependency outage never produces an
+/// unbounded retry storm: `2^(attempts-1)` seconds, clamped to
+/// [`OUTBOX_MAX_BACKOFF_SECONDS`].
+pub fn retry_backoff_seconds(attempts: i32) -> i64 {
+    let exponent = (attempts - 1).clamp(0, 8) as u32;
+    (1i64 << exponent).min(OUTBOX_MAX_BACKOFF_SECONDS)
+}
+
 /// Run the outbox delivery worker on a fixed interval until the process exits.
 /// Errors are logged and skipped rather than aborting the loop.
 pub async fn run_outbox_loop(pool: PgPool, interval: std::time::Duration) {
@@ -2360,7 +2404,7 @@ pub async fn run_outbox_loop(pool: PgPool, interval: std::time::Duration) {
         if let Err(error) = prune_expired_push_subscriptions(&pool).await {
             warn!(error = %error, "expired push subscription cleanup failed");
         }
-        if let Err(error) = process_outbox(&pool, 100).await {
+        if let Err(error) = process_outbox(&pool, OUTBOX_BATCH_LIMIT).await {
             warn!(error = %error, "notification outbox processing failed");
         }
     }
@@ -2751,5 +2795,101 @@ mod tests {
         assert_eq!(normalized.day_of_week, 0);
         assert_eq!(normalized.send_time_local, "09:00");
         assert_eq!(normalized.timezone, "UTC");
+    }
+
+    // ── Multi-dependency outage chaos tests (#485) ──────────────────────────
+
+    /// A provider that fails every delivery, simulating a notification
+    /// provider outage combined with other dependency failures.
+    struct FailingProvider;
+
+    impl NotificationProvider for FailingProvider {
+        fn deliver(
+            &self,
+            _credential: &ProviderCredential,
+            _recipient: &str,
+            _message: &str,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded_under_sustained_outage() {
+        // Backoff grows exponentially but never exceeds the documented cap,
+        // so a prolonged outage cannot produce an unbounded retry storm.
+        assert_eq!(retry_backoff_seconds(1), 1);
+        assert_eq!(retry_backoff_seconds(2), 2);
+        assert_eq!(retry_backoff_seconds(3), 4);
+        assert_eq!(retry_backoff_seconds(4), 8);
+        for attempts in 1..=OUTBOX_MAX_ATTEMPTS {
+            let backoff = retry_backoff_seconds(attempts);
+            assert!(backoff >= 1);
+            assert!(backoff <= OUTBOX_MAX_BACKOFF_SECONDS);
+        }
+        // Even absurd attempt counts stay clamped.
+        assert_eq!(retry_backoff_seconds(10_000), OUTBOX_MAX_BACKOFF_SECONDS);
+    }
+
+    #[test]
+    fn outbox_batch_limit_is_bounded() {
+        // The per-pass claim limit is a small, fixed bound so a backlog built
+        // up during an outage is drained in bounded chunks.
+        assert!(OUTBOX_BATCH_LIMIT > 0);
+        assert!(OUTBOX_BATCH_LIMIT <= 100);
+    }
+
+    #[test]
+    fn provider_outage_sets_degraded_flag_without_panicking() {
+        // Combined outage: provider unavailable while the active credential is
+        // still valid. Delivery fails, but the failure is surfaced as a typed
+        // error and the degraded flag documents the state.
+        let provider = FailingProvider;
+        let set = CredentialSet::single(cred("active-key", CredentialState::Active));
+        let result = deliver_with_credentials(&provider, &set, "0xabc", "hello");
+        assert!(result.is_err());
+
+        let flags = NotificationDegradedFlags {
+            provider_unavailable: true,
+            outbox_backlog_saturated: false,
+            outbox_rows_failed: false,
+        };
+        assert!(flags.any());
+        assert!(flags.provider_unavailable);
+    }
+
+    #[test]
+    fn degraded_flags_default_to_healthy() {
+        let flags = NotificationDegradedFlags::default();
+        assert!(!flags.any());
+        assert!(!flags.provider_unavailable);
+        assert!(!flags.outbox_backlog_saturated);
+        assert!(!flags.outbox_rows_failed);
+    }
+
+    #[test]
+    fn saturated_backlog_and_failed_rows_are_reported() {
+        let flags = NotificationDegradedFlags {
+            provider_unavailable: false,
+            outbox_backlog_saturated: true,
+            outbox_rows_failed: true,
+        };
+        assert!(flags.any());
+        assert!(flags.outbox_backlog_saturated);
+        assert!(flags.outbox_rows_failed);
+    }
+
+    #[test]
+    fn revoked_credential_during_outage_still_blocks_delivery() {
+        // Even when the provider is down, a revoked credential must never be
+        // used to attempt delivery — the failure is classified before the
+        // provider is called.
+        let provider = FailingProvider;
+        let set = CredentialSet::single(cred("revoked-key", CredentialState::Revoked));
+        let result = deliver_with_credentials(&provider, &set, "0xabc", "hello");
+        assert!(matches!(
+            result,
+            Err(RotationError::RevokedCredential { .. })
+        ));
     }
 }

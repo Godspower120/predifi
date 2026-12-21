@@ -176,12 +176,28 @@ pub enum RpcFault {
 }
 
 /// Shared, mutable fault state so tests can flip modes mid-traffic.
+///
+/// In addition to the current [`RpcFault`] mode, the handle tracks how many
+/// requests have been observed and how many were failed by an injected fault.
+/// Chaos tests use these counters to assert bounded resource use (e.g. that a
+/// retry loop does not hammer the RPC endpoint without bound during an outage)
+/// and to verify that recovery actually restores successful responses.
 #[derive(Clone)]
 pub struct FaultHandle {
     inner: Arc<Mutex<RpcFault>>,
+    requests: Arc<std::sync::atomic::AtomicU64>,
+    faults_injected: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl FaultHandle {
+    fn new(initial: RpcFault) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(initial)),
+            requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            faults_injected: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
     /// Set the current fault mode. Takes effect on subsequent requests.
     pub async fn set(&self, fault: RpcFault) {
         *self.inner.lock().await = fault;
@@ -190,6 +206,40 @@ impl FaultHandle {
     /// Read the current fault mode.
     pub async fn get(&self) -> RpcFault {
         *self.inner.lock().await
+    }
+
+    /// Clear any injected fault, restoring normal responses.
+    pub async fn recover(&self) {
+        self.set(RpcFault::None).await;
+    }
+
+    /// Total number of requests observed by the mock since it started.
+    pub fn requests_seen(&self) -> u64 {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of requests that were failed by an injected fault.
+    pub fn faults_injected(&self) -> u64 {
+        self.faults_injected
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Reset the request and fault counters without changing the fault mode.
+    pub fn reset_counters(&self) {
+        self.requests
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.faults_injected
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn record_request(&self) {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn record_fault(&self) {
+        self.faults_injected
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -212,9 +262,7 @@ impl MockRpcServer {
         let addr = listener.local_addr().expect("failed to get local addr");
         let url = format!("http://{}", addr);
 
-        let fault = FaultHandle {
-            inner: Arc::new(Mutex::new(initial)),
-        };
+        let fault = FaultHandle::new(initial);
         let fault_for_loop = fault.clone();
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -235,18 +283,22 @@ impl MockRpcServer {
                                 let mut buf = [0u8; 4096];
                                 let _ = socket.read(&mut buf).await;
                                 let request = String::from_utf8_lossy(&buf);
+                                fault.record_request();
                                 let mode = fault.get().await;
                                 match mode {
                                     RpcFault::None => {}
                                     RpcFault::Latency(d) => {
+                                        fault.record_fault();
                                         tokio::time::sleep(d).await;
                                     }
                                     RpcFault::ConnectionReset => {
+                                        fault.record_fault();
                                         // Drop the socket without writing a response.
                                         let _ = socket.shutdown().await;
                                         return;
                                     }
                                     RpcFault::Throttle => {
+                                        fault.record_fault();
                                         let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"throttled"}}"#;
                                         let response = format!(
                                             "HTTP/1.1 429 Too Many Requests\r\n\
@@ -524,6 +576,89 @@ mod tests {
             .send()
             .await;
         assert!(result.is_err());
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mock_rpc_tracks_fault_counters_and_recovers() {
+        let mock = MockRpcServer::start_with_fault(RpcFault::ConnectionReset).await;
+        let fault = mock.fault_handle();
+        let client = reqwest::Client::new();
+
+        for _ in 0..3 {
+            let result = client
+                .post(mock.url())
+                .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getHealth"}))
+                .send()
+                .await;
+            assert!(result.is_err(), "connection reset must fail the request");
+        }
+        assert_eq!(fault.requests_seen(), 3);
+        assert_eq!(fault.faults_injected(), 3);
+
+        fault.recover().await;
+        assert_eq!(fault.get().await, RpcFault::None);
+        let recovered = client
+            .post(mock.url())
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getHealth"}))
+            .send()
+            .await
+            .expect("request should succeed after recovery");
+        assert!(recovered.status().is_success());
+        assert_eq!(fault.requests_seen(), 4);
+        assert_eq!(fault.faults_injected(), 3, "recovered request is not a fault");
+
+        fault.reset_counters();
+        assert_eq!(fault.requests_seen(), 0);
+        assert_eq!(fault.faults_injected(), 0);
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mock_rpc_combined_outage_modes_are_deterministic() {
+        let mock = MockRpcServer::start_with_fault(RpcFault::Throttle).await;
+        let fault = mock.fault_handle();
+        let client = reqwest::Client::new();
+        let payload = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getHealth"});
+
+        // Throttle phase.
+        let throttled = client
+            .post(mock.url())
+            .json(&payload)
+            .send()
+            .await
+            .expect("request should complete");
+        assert_eq!(throttled.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        // Latency phase.
+        fault.set(RpcFault::Latency(Duration::from_millis(30))).await;
+        let start = std::time::Instant::now();
+        let delayed = client
+            .post(mock.url())
+            .json(&payload)
+            .send()
+            .await
+            .expect("request should succeed");
+        assert!(delayed.status().is_success());
+        assert!(start.elapsed() >= Duration::from_millis(30));
+
+        // Reset phase.
+        fault.set(RpcFault::ConnectionReset).await;
+        let reset = client.post(mock.url()).json(&payload).send().await;
+        assert!(reset.is_err());
+
+        // Recovery phase.
+        fault.recover().await;
+        let recovered = client
+            .post(mock.url())
+            .json(&payload)
+            .send()
+            .await
+            .expect("request should succeed");
+        assert!(recovered.status().is_success());
+
+        assert_eq!(fault.requests_seen(), 4);
+        assert_eq!(fault.faults_injected(), 3);
         mock.shutdown().await;
     }
 

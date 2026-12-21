@@ -529,3 +529,300 @@ pub fn assert_resumed_from_checkpoint(
         );
     }
 }
+
+/// Dependency boundaries that can be fault-injected simultaneously during a
+/// multi-dependency chaos scenario.
+///
+/// Each variant maps to one documented degraded-mode flag surfaced by the
+/// health/status endpoints so tests can assert the exact user-visible state.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dependency {
+    /// Stellar RPC (Horizon/Soroban) endpoint.
+    Rpc,
+    /// Redis cache / rate-limit store.
+    Redis,
+    /// Primary Postgres database.
+    Database,
+    /// Outbound notification delivery (webhooks / email).
+    Notification,
+}
+
+impl Dependency {
+    /// All dependencies covered by the multi-outage chaos suite.
+    #[allow(dead_code)]
+    pub const ALL: [Dependency; 4] = [
+        Dependency::Rpc,
+        Dependency::Redis,
+        Dependency::Database,
+        Dependency::Notification,
+    ];
+
+    /// Documented degraded-mode flag name exposed to operators and clients
+    /// when this dependency is unavailable.
+    #[allow(dead_code)]
+    pub fn degraded_flag(&self) -> &'static str {
+        match self {
+            Dependency::Rpc => "degraded_rpc",
+            Dependency::Redis => "degraded_cache",
+            Dependency::Database => "degraded_database",
+            Dependency::Notification => "degraded_notifications",
+        }
+    }
+}
+
+/// Documented degraded-mode flags for a set of failing dependencies.
+///
+/// The returned vector is sorted and de-duplicated so assertions are stable
+/// regardless of the order faults were injected.
+#[allow(dead_code)]
+pub fn expected_degraded_flags(failing: &[Dependency]) -> Vec<&'static str> {
+    let mut flags: Vec<&'static str> = failing.iter().map(Dependency::degraded_flag).collect();
+    flags.sort_unstable();
+    flags.dedup();
+    flags
+}
+
+/// Maximum number of concurrent in-flight requests the service may hold while
+/// dependencies are degraded.
+///
+/// Chaos tests assert that connection pools and internal queues never exceed
+/// this bound, preventing unbounded resource growth during an outage.
+#[allow(dead_code)]
+pub const MAX_DEGRADED_IN_FLIGHT: usize = 64;
+
+/// Maximum number of queued notification jobs retained while the notification
+/// dependency is unavailable. Older jobs must be dropped or coalesced rather
+/// than growing the queue without bound.
+#[allow(dead_code)]
+pub const MAX_DEGRADED_NOTIFICATION_QUEUE: usize = 256;
+
+/// Maximum time a single request may wait on a degraded dependency before the
+/// service fails fast with a documented degraded response.
+///
+/// This is intentionally tighter than [`DEPENDENCY_RECOVERY_BOUND`]: individual
+/// requests must not stall for the full recovery window.
+#[allow(dead_code)]
+pub const DEGRADED_REQUEST_DEADLINE: Duration = Duration::from_millis(750);
+
+/// A single fault injected into one dependency for a chaos scenario.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DependencyFault {
+    /// Which dependency is affected.
+    pub dependency: Dependency,
+    /// How the dependency fails.
+    pub kind: FaultKind,
+    /// How long the fault stays active before recovery is exercised.
+    pub duration: Duration,
+}
+
+impl DependencyFault {
+    /// Construct a fault, clamping its duration to at least
+    /// [`MIN_FAULT_DURATION`] so the system actually observes degraded behavior.
+    #[allow(dead_code)]
+    pub fn new(dependency: Dependency, kind: FaultKind, duration: Duration) -> Self {
+        Self {
+            dependency,
+            kind,
+            duration: duration.max(MIN_FAULT_DURATION),
+        }
+    }
+}
+
+/// A multi-dependency chaos scenario: a set of faults injected at the same time.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ChaosScenario {
+    /// Human-readable scenario name used in test output.
+    pub name: &'static str,
+    /// Faults active simultaneously during the scenario.
+    pub faults: Vec<DependencyFault>,
+}
+
+impl ChaosScenario {
+    /// Build a scenario from a name and fault list.
+    #[allow(dead_code)]
+    pub fn new(name: &'static str, faults: Vec<DependencyFault>) -> Self {
+        Self { name, faults }
+    }
+
+    /// Dependencies failing in this scenario.
+    #[allow(dead_code)]
+    pub fn failing_dependencies(&self) -> Vec<Dependency> {
+        let mut deps: Vec<Dependency> = self.faults.iter().map(|f| f.dependency).collect();
+        deps.sort_by_key(|d| d.degraded_flag());
+        deps.dedup();
+        deps
+    }
+
+    /// Documented degraded flags expected while this scenario is active.
+    #[allow(dead_code)]
+    pub fn expected_flags(&self) -> Vec<&'static str> {
+        expected_degraded_flags(&self.failing_dependencies())
+    }
+
+    /// Longest fault duration in the scenario; the fault window the system
+    /// must survive before recovery begins.
+    #[allow(dead_code)]
+    pub fn fault_window(&self) -> Duration {
+        self.faults
+            .iter()
+            .map(|f| f.duration)
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+}
+
+/// Resource usage observed while a chaos scenario is active.
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ResourceUsage {
+    /// Peak number of concurrent in-flight requests.
+    pub peak_in_flight: usize,
+    /// Peak number of queued notification jobs.
+    pub peak_notification_queue: usize,
+    /// Peak number of open database connections.
+    pub peak_db_connections: usize,
+    /// Peak number of open Redis connections.
+    pub peak_redis_connections: usize,
+}
+
+impl ResourceUsage {
+    /// Returns true when every observed resource stayed within its documented
+    /// degraded-mode bound.
+    #[allow(dead_code)]
+    pub fn is_bounded(&self) -> bool {
+        self.peak_in_flight <= MAX_DEGRADED_IN_FLIGHT
+            && self.peak_notification_queue <= MAX_DEGRADED_NOTIFICATION_QUEUE
+            && self.peak_db_connections <= MAX_DEGRADED_IN_FLIGHT
+            && self.peak_redis_connections <= MAX_DEGRADED_IN_FLIGHT
+    }
+}
+
+/// Outcome of running a chaos scenario, used by assertions in the chaos suite.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ChaosOutcome {
+    /// Flags reported by the service while faults were active.
+    pub observed_flags: Vec<&'static str>,
+    /// Longest single request latency observed during the fault window.
+    pub worst_request_latency: Duration,
+    /// Peak resource usage observed during the fault window.
+    pub resources: ResourceUsage,
+    /// Recovery metrics captured after the faults were lifted.
+    pub recovery: RecoveryMetrics,
+}
+
+impl ChaosOutcome {
+    /// Assert that the service reported exactly the documented degraded flags.
+    #[allow(dead_code)]
+    pub fn assert_flags(&self, scenario: &ChaosScenario) {
+        let mut observed = self.observed_flags.clone();
+        observed.sort_unstable();
+        observed.dedup();
+        assert_eq!(
+            observed,
+            scenario.expected_flags(),
+            "scenario `{}` reported unexpected degraded flags",
+            scenario.name
+        );
+    }
+
+    /// Assert that no request exceeded the degraded request deadline.
+    #[allow(dead_code)]
+    pub fn assert_deadlines(&self, scenario: &ChaosScenario) {
+        assert!(
+            self.worst_request_latency <= DEGRADED_REQUEST_DEADLINE,
+            "scenario `{}` exceeded degraded request deadline: {:?} > {:?}",
+            scenario.name,
+            self.worst_request_latency,
+            DEGRADED_REQUEST_DEADLINE
+        );
+    }
+
+    /// Assert that resource usage stayed within documented bounds.
+    #[allow(dead_code)]
+    pub fn assert_resources_bounded(&self, scenario: &ChaosScenario) {
+        assert!(
+            self.resources.is_bounded(),
+            "scenario `{}` exceeded resource bounds: {:?}",
+            scenario.name,
+            self.resources
+        );
+    }
+
+    /// Assert that the service recovered within [`DEPENDENCY_RECOVERY_BOUND`]
+    /// without losing or duplicating events.
+    #[allow(dead_code)]
+    pub fn assert_recovered(&self, scenario: &ChaosScenario) {
+        assert!(
+            self.recovery.is_healthy(),
+            "scenario `{}` did not recover cleanly: {:?}",
+            scenario.name,
+            self.recovery
+        );
+    }
+
+    /// Run every invariant assertion for the scenario.
+    #[allow(dead_code)]
+    pub fn assert_all(&self, scenario: &ChaosScenario) {
+        self.assert_flags(scenario);
+        self.assert_deadlines(scenario);
+        self.assert_resources_bounded(scenario);
+        self.assert_recovered(scenario);
+    }
+}
+
+/// Canonical multi-dependency outage combinations exercised by the chaos suite.
+///
+/// Each scenario injects faults into several dependencies at once so that
+/// interactions between degraded modes are covered, not just single outages.
+#[allow(dead_code)]
+pub fn multi_dependency_chaos_scenarios() -> Vec<ChaosScenario> {
+    let window = Duration::from_secs(2);
+    vec![
+        ChaosScenario::new(
+            "rpc_and_redis_outage",
+            vec![
+                DependencyFault::new(Dependency::Rpc, FaultKind::Outage, window),
+                DependencyFault::new(Dependency::Redis, FaultKind::Outage, window),
+            ],
+        ),
+        ChaosScenario::new(
+            "database_and_notification_outage",
+            vec![
+                DependencyFault::new(Dependency::Database, FaultKind::Outage, window),
+                DependencyFault::new(Dependency::Notification, FaultKind::Outage, window),
+            ],
+        ),
+        ChaosScenario::new(
+            "rpc_latency_with_redis_throttling",
+            vec![
+                DependencyFault::new(Dependency::Rpc, FaultKind::Latency, window),
+                DependencyFault::new(Dependency::Redis, FaultKind::Throttling, window),
+            ],
+        ),
+        ChaosScenario::new(
+            "full_stack_outage",
+            Dependency::ALL
+                .iter()
+                .map(|dep| DependencyFault::new(*dep, FaultKind::Outage, window))
+                .collect(),
+        ),
+        ChaosScenario::new(
+            "full_stack_connection_reset",
+            Dependency::ALL
+                .iter()
+                .map(|dep| DependencyFault::new(*dep, FaultKind::ConnectionReset, window))
+                .collect(),
+        ),
+    ]
+}
+
+/// Assert that a chaos outcome satisfies every documented invariant for the
+/// scenario that produced it.
+#[allow(dead_code)]
+pub fn assert_chaos_invariants(scenario: &ChaosScenario, outcome: &ChaosOutcome) {
+    outcome.assert_all(scenario);
+}

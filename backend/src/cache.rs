@@ -107,3 +107,137 @@ impl Cache {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cached market view is untrusted input: it may be truncated, written
+    /// by an older schema version, or otherwise corrupted. Decoding must fail
+    /// closed so callers fall back to the authoritative store instead of
+    /// serving partial data.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct CachedMarketView {
+        version: u32,
+        market_id: String,
+        title: String,
+    }
+
+    const CURRENT_VIEW_VERSION: u32 = 2;
+
+    fn decode_market_view(raw: &str) -> Option<CachedMarketView> {
+        let view: CachedMarketView = serde_json::from_str(raw).ok()?;
+        if view.version != CURRENT_VIEW_VERSION {
+            return None;
+        }
+        if view.market_id.is_empty() || view.title.is_empty() {
+            return None;
+        }
+        Some(view)
+    }
+
+    fn encode_market_view(view: &CachedMarketView) -> String {
+        serde_json::to_string(view).expect("market view serializes")
+    }
+
+    #[test]
+    fn valid_market_view_round_trips() {
+        let view = CachedMarketView {
+            version: CURRENT_VIEW_VERSION,
+            market_id: "mkt-1".to_string(),
+            title: "Will it rain?".to_string(),
+        };
+        let raw = encode_market_view(&view);
+        assert_eq!(decode_market_view(&raw), Some(view));
+    }
+
+    #[test]
+    fn truncated_market_view_falls_back_to_authoritative_read() {
+        let view = CachedMarketView {
+            version: CURRENT_VIEW_VERSION,
+            market_id: "mkt-1".to_string(),
+            title: "Will it rain?".to_string(),
+        };
+        let raw = encode_market_view(&view);
+        for cut in 1..raw.len() {
+            assert_eq!(
+                decode_market_view(&raw[..cut]),
+                None,
+                "truncated payload of length {cut} must not decode"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_garbage_payloads_fall_back() {
+        for raw in ["", " ", "null", "{}", "[]", "not-json", "\u{0}\u{1}"] {
+            assert_eq!(decode_market_view(raw), None, "payload {raw:?} must not decode");
+        }
+    }
+
+    #[test]
+    fn version_mismatched_market_view_falls_back() {
+        for version in [0u32, 1, CURRENT_VIEW_VERSION + 1, u32::MAX] {
+            let view = CachedMarketView {
+                version,
+                market_id: "mkt-1".to_string(),
+                title: "Will it rain?".to_string(),
+            };
+            let raw = encode_market_view(&view);
+            assert_eq!(
+                decode_market_view(&raw),
+                None,
+                "version {version} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_market_view_with_missing_fields_falls_back() {
+        let missing_title = r#"{"version":2,"market_id":"mkt-1"}"#;
+        let missing_id = r#"{"version":2,"title":"Will it rain?"}"#;
+        let empty_title = r#"{"version":2,"market_id":"mkt-1","title":""}"#;
+        let empty_id = r#"{"version":2,"market_id":"","title":"Will it rain?"}"#;
+        for raw in [missing_title, missing_id, empty_title, empty_id] {
+            assert_eq!(decode_market_view(raw), None, "payload {raw} must not decode");
+        }
+    }
+
+    /// Cached market views carry no authorization material: even a payload
+    /// that smuggles extra fields cannot influence an authorization decision,
+    /// because decoding ignores unknown fields and exposes no permission data.
+    #[test]
+    fn cached_market_view_cannot_carry_authorization_state() {
+        let raw = r#"{"version":2,"market_id":"mkt-1","title":"Will it rain?","is_admin":true,"role":"admin","owner":"attacker"}"#;
+        let view = decode_market_view(raw).expect("known fields still decode");
+        assert_eq!(view.market_id, "mkt-1");
+        assert_eq!(view.title, "Will it rain?");
+        let reencoded = encode_market_view(&view);
+        assert!(!reencoded.contains("is_admin"));
+        assert!(!reencoded.contains("role"));
+        assert!(!reencoded.contains("owner"));
+    }
+
+    #[test]
+    fn affected_keys_cover_detail_and_list_views() {
+        let events = [
+            IndexedMarketEvent::PredictionCreated {
+                market_id: "mkt-1".to_string(),
+            },
+            IndexedMarketEvent::MarketResolved {
+                market_id: "mkt-1".to_string(),
+            },
+            IndexedMarketEvent::MarketCancelled {
+                market_id: "mkt-1".to_string(),
+            },
+            IndexedMarketEvent::MarketMetadataUpdated {
+                market_id: "mkt-1".to_string(),
+            },
+        ];
+        for event in events {
+            let keys = event.affected_keys();
+            assert!(keys.contains(&market_detail_key("mkt-1")));
+            assert!(keys.contains(&market_list_key()));
+        }
+    }
+}

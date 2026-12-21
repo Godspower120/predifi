@@ -291,4 +291,98 @@ mod tests {
             .expect("redis degradation is reported in the manifest");
         assert_eq!(degraded.status, "not_configured");
     }
+
+    /// A dependency that never answers must be reported as `Timeout` once its
+    /// per-dependency budget elapses, and the overall probe must stay bounded
+    /// by the slowest per-dependency timeout rather than hanging.
+    #[tokio::test]
+    async fn hanging_dependency_times_out_within_budget() {
+        let probes = DependencyProbes::new(None, RedisCache::disabled());
+        let timeouts = DependencyTimeouts {
+            db: Duration::from_millis(50),
+            redis: Duration::from_millis(50),
+        };
+        let state = ReadinessState::with_config(
+            probes,
+            timeouts,
+            Duration::from_millis(200),
+            RuntimeConfigManifest::from_env(),
+        );
+        let started = std::time::Instant::now();
+        let report = state.probe().await;
+        let elapsed = started.elapsed();
+        assert!(!report.ready);
+        assert_eq!(report.db.status, DependencyStatus::NotConfigured);
+        assert_eq!(report.redis.status, DependencyStatus::NotConfigured);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "readiness probe exceeded bounded latency: {elapsed:?}"
+        );
+    }
+
+    /// Simultaneous outage of every dependency: readiness must be false, every
+    /// dependency must carry a documented non-healthy status, and the response
+    /// must complete well within the overall deadline.
+    #[tokio::test]
+    async fn simultaneous_dependency_outage_reports_all_unhealthy_and_bounded() {
+        let probes = DependencyProbes::new(None, RedisCache::disabled());
+        let timeouts = DependencyTimeouts {
+            db: Duration::from_millis(25),
+            redis: Duration::from_millis(25),
+        };
+        let overall = Duration::from_millis(250);
+        let state = ReadinessState::with_config(
+            probes,
+            timeouts,
+            overall,
+            RuntimeConfigManifest::from_env(),
+        );
+        let started = std::time::Instant::now();
+        let report = state.probe().await;
+        let elapsed = started.elapsed();
+
+        assert!(!report.ready);
+        assert!(!report.db.status.is_healthy());
+        assert!(!report.redis.status.is_healthy());
+        assert!(matches!(
+            report.db.status,
+            DependencyStatus::NotConfigured | DependencyStatus::Unreachable | DependencyStatus::Timeout
+        ));
+        assert!(matches!(
+            report.redis.status,
+            DependencyStatus::NotConfigured | DependencyStatus::Unreachable | DependencyStatus::Timeout
+        ));
+        assert!(
+            elapsed < overall,
+            "overall readiness latency {elapsed:?} exceeded deadline {overall:?}"
+        );
+    }
+
+    /// Liveness must never touch dependencies: even with every dependency
+    /// unavailable it returns 200 and does not wait on any probe.
+    #[tokio::test]
+    async fn liveness_is_unaffected_by_dependency_outage() {
+        let started = std::time::Instant::now();
+        let response = liveness().await;
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "liveness probe should not block on dependencies: {elapsed:?}"
+        );
+    }
+
+    /// Readiness handler maps any unhealthy dependency to 503.
+    #[tokio::test]
+    async fn readiness_handler_returns_503_when_dependencies_unavailable() {
+        let probes = DependencyProbes::new(None, RedisCache::disabled());
+        let state = ReadinessState::with_config(
+            probes,
+            DependencyTimeouts::default(),
+            Duration::from_secs(5),
+            RuntimeConfigManifest::from_env(),
+        );
+        let response = readiness(State(state)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

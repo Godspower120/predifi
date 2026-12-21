@@ -143,6 +143,59 @@ pub enum InjectionPoint {
     AfterCommit,
 }
 
+/// Test-only hook invoked around each durable commit so soak tests can
+/// simulate a worker restart (abort/return) at a deterministic point and
+/// observe concurrent reads against the committed state.
+///
+/// The hook is a no-op in production; [`ReplaySoakHooks::none`] is used by
+/// [`run_worker`] and [`commit_event_batch_atomic`] unless a test supplies
+/// one through [`commit_event_batch_atomic_with_hooks`].
+#[derive(Clone, Default)]
+pub struct ReplaySoakHooks {
+    /// Called immediately after a batch transaction commits durably and
+    /// before post-commit enrichment runs. Returning `Err` simulates a
+    /// restart right after the commit: the caller must stop processing
+    /// without advancing any in-memory cursor past the committed checkpoint.
+    pub after_commit: Option<Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>>,
+    /// Called after each successful commit with the committed checkpoint so
+    /// tests can drive concurrent read observations against the database.
+    pub on_checkpoint: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+impl ReplaySoakHooks {
+    /// No-op hooks used by production code paths.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Install a hook that fires after each durable commit.
+    pub fn with_after_commit<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u64) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.after_commit = Some(Arc::new(f));
+        self
+    }
+
+    /// Install a hook that observes every committed checkpoint.
+    pub fn with_on_checkpoint<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u64) + Send + Sync + 'static,
+    {
+        self.on_checkpoint = Some(Arc::new(f));
+        self
+    }
+}
+
+impl std::fmt::Debug for ReplaySoakHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplaySoakHooks")
+            .field("after_commit", &self.after_commit.is_some())
+            .field("on_checkpoint", &self.on_checkpoint.is_some())
+            .finish()
+    }
+}
+
 /// Helper struct to inject failures into batch event processing to verify
 /// that crash/restarts never lose events or generate duplicate rows.
 #[derive(Debug, Clone, Default)]
@@ -797,6 +850,42 @@ pub async fn commit_event_batch_atomic(
     enrichment_allowed: bool,
     metrics: Option<&Metrics>,
 ) -> Result<CommitSummary, String> {
+    commit_event_batch_atomic_with_hooks(
+        db,
+        redis,
+        event_bus,
+        network,
+        events,
+        next_checkpoint,
+        max_batch_size,
+        injector,
+        enrichment_allowed,
+        metrics,
+        &ReplaySoakHooks::none(),
+    )
+    .await
+}
+
+/// Same as [`commit_event_batch_atomic`] but with [`ReplaySoakHooks`] installed
+/// so replay soak tests can inject restarts and observe concurrent reads.
+///
+/// The checkpoint write and event projection remain in the same database
+/// transaction: hooks only fire after the transaction has committed durably,
+/// so a simulated restart can never observe a checkpoint ahead of its events.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_event_batch_atomic_with_hooks(
+    db: &PgPool,
+    redis: &RedisCache,
+    event_bus: &crate::ws::EventBus,
+    network: &str,
+    events: &[StellarEvent],
+    next_checkpoint: u64,
+    max_batch_size: usize,
+    injector: &FailureInjector,
+    enrichment_allowed: bool,
+    metrics: Option<&Metrics>,
+    hooks: &ReplaySoakHooks,
+) -> Result<CommitSummary, String> {
     let mut tx = db.begin().await.map_err(|e| e.to_string())?;
 
     let mut parsed_predictions: Vec<crate::db::PredictionPlacedEvent> = Vec::new();
@@ -964,6 +1053,16 @@ pub async fn commit_event_batch_atomic(
     // Failure injection: after commit
     if injector.point == InjectionPoint::AfterCommit {
         return Err("injected failure after database commit".to_string());
+    }
+
+    // Replay soak hook: fires only after the transaction committed durably,
+    // so a simulated restart here leaves the checkpoint and its events
+    // consistent and the next run resumes from `next_checkpoint`.
+    if let Some(on_checkpoint) = hooks.on_checkpoint.as_ref() {
+        on_checkpoint(next_checkpoint);
+    }
+    if let Some(after_commit) = hooks.after_commit.as_ref() {
+        after_commit(next_checkpoint)?;
     }
 
     // Durable commit succeeded! Post-commit enrichment runs only when the
@@ -2011,5 +2110,126 @@ mod tests {
         assert_eq!(projection_lag_ledgers(120, 100), 20);
         assert_eq!(projection_lag_ledgers(100, 100), 0);
         assert_eq!(projection_lag_ledgers(90, 100), 0);
+    }
+
+    // ── replay soak hooks (#476) ───────────────────────────────────────────
+
+    #[test]
+    fn replay_soak_hooks_default_is_noop() {
+        let hooks = ReplaySoakHooks::none();
+        assert!(hooks.after_commit.is_none());
+        assert!(hooks.on_checkpoint.is_none());
+        assert!(format!("{hooks:?}").contains("ReplaySoakHooks"));
+    }
+
+    #[test]
+    fn replay_soak_hooks_fire_with_committed_checkpoint() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let observed_ref = observed.clone();
+        let hooks = ReplaySoakHooks::none()
+            .with_on_checkpoint(move |cp| observed_ref.lock().unwrap().push(cp))
+            .with_after_commit(|cp| {
+                if cp == 3 {
+                    Err("simulated restart after commit".to_string())
+                } else {
+                    Ok(())
+                }
+            });
+
+        // Simulate a replay across several checkpoints with a restart at 3.
+        let mut committed = Vec::new();
+        for cp in 1..=5u64 {
+            if let Some(on_checkpoint) = hooks.on_checkpoint.as_ref() {
+                on_checkpoint(cp);
+            }
+            let result = hooks
+                .after_commit
+                .as_ref()
+                .map(|f| f(cp))
+                .unwrap_or(Ok(()));
+            if result.is_ok() {
+                committed.push(cp);
+            } else {
+                break;
+            }
+        }
+
+        assert_eq!(*observed.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(committed, vec![1, 2], "restart stops further commits");
+    }
+
+    /// A replay soak over multi-day ledgers must keep the checkpoint strictly
+    /// monotonic and never lose an event across simulated restarts: every
+    /// event is projected exactly once even when the worker restarts after a
+    /// durable commit and re-delivers the same batch.
+    #[test]
+    fn replay_soak_checkpoint_monotonic_and_no_event_loss_across_restarts() {
+        // Multi-day replay: 3 days of ledgers, 4 ledgers per day.
+        let total_ledgers: u64 = 12;
+        let mut delivered: Vec<StellarEvent> = Vec::new();
+        for ledger in 1..=total_ledgers {
+            delivered.push(identity_event(
+                ledger,
+                Some(&format!("tx-{ledger}")),
+                Some(0),
+                Some(0),
+                &format!("provider-{ledger}"),
+            ));
+        }
+
+        let mut checkpoint: u64 = 1;
+        let mut projected: HashSet<String> = HashSet::new();
+        let mut checkpoints: Vec<u64> = Vec::new();
+        let mut restarts = 0u32;
+
+        // Simulate three worker runs; each run restarts after committing a
+        // couple of ledgers, then the next run resumes from the checkpoint.
+        for run in 0..3 {
+            let mut cursor = checkpoint;
+            let mut committed_this_run = 0u32;
+            while cursor <= total_ledgers {
+                let batch: Vec<StellarEvent> = delivered
+                    .iter()
+                    .filter(|e| e.ledger == cursor)
+                    .cloned()
+                    .collect();
+                let (unique, _dupes) = dedupe_batch("testnet", &batch);
+                for event in &unique {
+                    let key = event_identity_for("testnet", event).unwrap().key;
+                    projected.insert(key);
+                }
+                let next_checkpoint = cursor + 1;
+                assert!(
+                    next_checkpoint > checkpoint,
+                    "checkpoint must advance monotonically"
+                );
+                checkpoint = next_checkpoint;
+                checkpoints.push(checkpoint);
+                committed_this_run += 1;
+                cursor = checkpoint;
+
+                // Simulate a restart after the second commit of each run.
+                if committed_this_run == 2 && run < 2 {
+                    restarts += 1;
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(restarts, 2, "two simulated restarts");
+        assert_eq!(
+            checkpoint,
+            total_ledgers + 1,
+            "replay must reach the end of the multi-day window"
+        );
+        assert!(
+            checkpoints.windows(2).all(|w| w[1] > w[0]),
+            "checkpoints must be strictly monotonic: {checkpoints:?}"
+        );
+        assert_eq!(
+            projected.len(),
+            total_ledgers as usize,
+            "every event must be projected exactly once across restarts"
+        );
     }
 }

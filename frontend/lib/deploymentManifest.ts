@@ -18,6 +18,22 @@ import type {
 
 export type { ContractIdentityDiagnostic };
 
+/**
+ * Reference to the versioned client release manifest that this deployment
+ * was built against.  The release manifest is published per package version
+ * and retained historically so deployments remain reproducible.
+ */
+export interface ReleaseManifestReference {
+  /** Semver package version of the client that produced this deployment. */
+  packageVersion: string;
+  /** Supported contract/API range, e.g. `>=1.0.0 <2.0.0`. */
+  contractRange: string;
+  /** Schema revision the client expects the backend/contract to expose. */
+  schemaRevision: string;
+  /** Content hash (e.g. sha256-<hex>) of the referenced release manifest. */
+  hash: string;
+}
+
 /** Shape of a versioned deployment manifest file. */
 export interface DeploymentManifest {
   version: number;
@@ -25,6 +41,8 @@ export interface DeploymentManifest {
   contractId: string;
   /** ISO-8601 timestamp of the last deployment. */
   deployedAt: string;
+  /** Optional reference to the versioned client release manifest. */
+  release?: ReleaseManifestReference;
 }
 
 /** URL of the pinned manifest; override per environment. */
@@ -35,15 +53,109 @@ const MANIFEST_URL =
 /** Seconds before a successfully loaded manifest is considered stale. */
 const MANIFEST_MAX_AGE_SECONDS = 60 * 60 * 24; // 24 hours
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isReleaseManifestReference(
+  value: unknown,
+): value is ReleaseManifestReference {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    isNonEmptyString(v.packageVersion) &&
+    isNonEmptyString(v.contractRange) &&
+    isNonEmptyString(v.schemaRevision) &&
+    isNonEmptyString(v.hash)
+  );
+}
+
 function isManifest(value: unknown): value is DeploymentManifest {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   return (
     v.version === 1 &&
-    typeof v.network === "string" && v.network.trim().length > 0 &&
-    typeof v.contractId === "string" && v.contractId.trim().length > 0 &&
-    typeof v.deployedAt === "string"
+    isNonEmptyString(v.network) &&
+    isNonEmptyString(v.contractId) &&
+    typeof v.deployedAt === "string" &&
+    (v.release === undefined || isReleaseManifestReference(v.release))
   );
+}
+
+/**
+ * Parse a semver-ish version string into numeric parts.  Returns `null` for
+ * values that are not `major.minor.patch` (optionally prefixed with `v`).
+ */
+function parseVersion(value: string): [number, number, number] | null {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(value.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareVersions(
+  a: [number, number, number],
+  b: [number, number, number],
+): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Check whether `version` satisfies a simple range expression such as
+ * `>=1.0.0 <2.0.0`, `^1.2.0`, `~1.2.0`, or an exact version.  Returns `null`
+ * when the range cannot be parsed so callers can report a format error.
+ */
+export function satisfiesContractRange(
+  version: string,
+  range: string,
+): boolean | null {
+  const parsedVersion = parseVersion(version);
+  if (!parsedVersion) return null;
+
+  const tokens = range.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  for (const token of tokens) {
+    if (token.startsWith("^") || token.startsWith("~")) {
+      const base = parseVersion(token.slice(1));
+      if (!base) return null;
+      const cmp = compareVersions(parsedVersion, base);
+      if (cmp < 0) return false;
+      if (token.startsWith("^")) {
+        // Caret: allow changes that do not modify the left-most non-zero part.
+        const upper: [number, number, number] =
+          base[0] > 0
+            ? [base[0] + 1, 0, 0]
+            : base[1] > 0
+              ? [0, base[1] + 1, 0]
+              : [0, 0, base[2] + 1];
+        if (compareVersions(parsedVersion, upper) >= 0) return false;
+      } else {
+        // Tilde: allow patch-level changes.
+        const upper: [number, number, number] = [base[0], base[1] + 1, 0];
+        if (compareVersions(parsedVersion, upper) >= 0) return false;
+      }
+      continue;
+    }
+
+    const opMatch = /^(>=|<=|>|<|=)?(.+)$/.exec(token);
+    if (!opMatch) return null;
+    const op = opMatch[1] ?? "=";
+    const base = parseVersion(opMatch[2]);
+    if (!base) return null;
+    const cmp = compareVersions(parsedVersion, base);
+    const ok =
+      op === ">=" ? cmp >= 0 :
+      op === "<=" ? cmp <= 0 :
+      op === ">" ? cmp > 0 :
+      op === "<" ? cmp < 0 :
+      cmp === 0;
+    if (!ok) return false;
+  }
+
+  return true;
 }
 
 function manifestDiagnostic(
@@ -164,6 +276,63 @@ export async function verifyContractIdentity(): Promise<ContractIdentityDiagnost
         actualNetwork: configuredNetwork,
       },
     );
+  }
+
+  // Release manifest reference checks (package version, contract range,
+  // schema revision, hash).  Only enforced when the manifest pins a release.
+  if (manifest.release) {
+    const release = manifest.release;
+    const configuredVersion =
+      process.env.NEXT_PUBLIC_APP_VERSION ?? null;
+    const configuredSchemaRevision =
+      process.env.NEXT_PUBLIC_SCHEMA_REVISION ?? null;
+
+    if (configuredVersion?.trim()) {
+      const satisfies = satisfiesContractRange(
+        configuredVersion,
+        release.contractRange,
+      );
+      if (satisfies === null) {
+        return manifestDiagnostic(
+          "UNAVAILABLE",
+          `The release manifest contract range (${release.contractRange}) or client version (${configuredVersion}) is malformed. Contract identity is unverified.`,
+          {
+            expectedContractId: manifest.contractId,
+            actualContractId: configuredContractId,
+            expectedNetwork: manifest.network,
+            actualNetwork: configuredNetwork,
+          },
+        );
+      }
+      if (!satisfies) {
+        return manifestDiagnostic(
+          "MISMATCH",
+          `The client version (${configuredVersion}) is outside the supported contract range (${release.contractRange}) pinned by the release manifest.`,
+          {
+            expectedContractId: manifest.contractId,
+            actualContractId: configuredContractId,
+            expectedNetwork: manifest.network,
+            actualNetwork: configuredNetwork,
+          },
+        );
+      }
+    }
+
+    if (
+      configuredSchemaRevision?.trim() &&
+      configuredSchemaRevision.trim() !== release.schemaRevision.trim()
+    ) {
+      return manifestDiagnostic(
+        "MISMATCH",
+        `The configured schema revision (${configuredSchemaRevision}) does not match the release manifest (${release.schemaRevision}).`,
+        {
+          expectedContractId: manifest.contractId,
+          actualContractId: configuredContractId,
+          expectedNetwork: manifest.network,
+          actualNetwork: configuredNetwork,
+        },
+      );
+    }
   }
 
   return null;

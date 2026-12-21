@@ -12,6 +12,12 @@ import {
   STELLAR_NETWORK_LABELS,
 } from "@/lib/walletErrors";
 import { isDemoModeActive } from "@/lib/demoMode";
+import {
+  getWalletAdapter,
+  isOperationSupported,
+  makeUnsupportedOperationError,
+  type WalletCapability,
+} from "@/lib/walletAdapter";
 
 export interface WalletConnectionState {
   address: string | null;
@@ -62,6 +68,14 @@ export function useWalletConnection(): WalletConnectionState {
   }, []);
 
   const refreshNetwork = useCallback(async (): Promise<string | null> => {
+    const adapter = getWalletAdapter();
+    if (!adapter || !isOperationSupported(adapter, "network")) {
+      if (adapter) {
+        setError(makeUnsupportedOperationError("network"));
+      }
+      setNetwork(null);
+      return null;
+    }
     const api = getFreighterApi();
     if (!api) {
       setNetwork(null);
@@ -101,6 +115,13 @@ export function useWalletConnection(): WalletConnectionState {
         return null;
       }
 
+      const adapter = getWalletAdapter();
+      if (!adapter) {
+        const err = makeWalletError("EXTENSION_NOT_INSTALLED");
+        setError(err);
+        return null;
+      }
+
       const api = getFreighterApi();
       if (!api) {
         const err = makeWalletError("EXTENSION_NOT_INSTALLED");
@@ -108,8 +129,18 @@ export function useWalletConnection(): WalletConnectionState {
         return null;
       }
 
+      // Identity is required to connect; fail fast when the adapter cannot provide it.
+      if (!isOperationSupported(adapter, "identity")) {
+        setError(makeUnsupportedOperationError("identity"));
+        return null;
+      }
+
       // Network check before requesting access
       try {
+        if (!isOperationSupported(adapter, "network")) {
+          setError(makeUnsupportedOperationError("network"));
+          return null;
+        }
         const currentNetwork =
           (await api.getNetworkDetails?.())?.network ??
           (await api.getNetwork?.()) ??
@@ -191,4 +222,22 @@ export function useWalletConnection(): WalletConnectionState {
  */
 export function handleTransactionError(err: unknown): WalletError {
   return classifyWalletError(err);
+}
+
+/**
+ * Guard signing / simulation operations against adapters that do not
+ * advertise the required capability. Returns a structured WalletError when
+ * the operation is unsupported, or null when it may proceed.
+ */
+export function checkWalletOperation(
+  operation: WalletCapability
+): WalletError | null {
+  const adapter = getWalletAdapter();
+  if (!adapter) {
+    return makeWalletError("EXTENSION_NOT_INSTALLED");
+  }
+  if (!isOperationSupported(adapter, operation)) {
+    return makeUnsupportedOperationError(operation);
+  }
+  return null;
 }

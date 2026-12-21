@@ -181,6 +181,126 @@ pub async fn save_checkpoint(
     Ok(())
 }
 
+/// Error returned when a checkpoint write would move the cursor backwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointRegression {
+    /// The ledger currently persisted for the listener.
+    pub current: u64,
+    /// The ledger the caller attempted to persist.
+    pub attempted: u64,
+}
+
+impl std::fmt::Display for CheckpointRegression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "checkpoint regression rejected: attempted to persist ledger {} but current checkpoint is {}",
+            self.attempted, self.current
+        )
+    }
+}
+
+impl std::error::Error for CheckpointRegression {}
+
+/// Decide whether a checkpoint write is allowed to proceed.
+///
+/// Checkpoints are monotonically non-decreasing: re-writing the same ledger is
+/// idempotent and allowed, but moving backwards is rejected so that a restart
+/// or concurrent writer can never cause events to be replayed from an earlier
+/// cursor than the one already committed.
+pub fn check_monotonic(
+    current: Option<u64>,
+    attempted: u64,
+) -> Result<(), CheckpointRegression> {
+    match current {
+        Some(current) if attempted < current => Err(CheckpointRegression { current, attempted }),
+        _ => Ok(()),
+    }
+}
+
+/// Persist a checkpoint only if it does not regress the stored cursor.
+///
+/// Reads the current checkpoint (via [`load_checkpoint`]) and rejects writes
+/// that would move backwards. The check and the write are performed in the
+/// same transaction so concurrent writers cannot interleave a regression.
+///
+/// Returns `Ok(true)` when the checkpoint was written, `Ok(false)` when the
+/// attempted ledger was already persisted (idempotent no-op), and an error
+/// when the write would regress the cursor or the database fails.
+#[instrument(skip(pool), name = "db.save_checkpoint_monotonic", fields(listener_id = %listener_id, ledger = ledger))]
+pub async fn save_checkpoint_monotonic(
+    pool: &PgPool,
+    listener_id: &str,
+    ledger: u64,
+) -> Result<bool, SaveCheckpointError> {
+    let mut tx = pool.begin().await?;
+
+    // Lock the existing row (if any) so concurrent writers serialize on it.
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT last_ledger FROM listener_checkpoints WHERE id = $1 FOR UPDATE",
+    )
+    .bind(listener_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let current_u64 = match current {
+        Some(v) if v < 0 => {
+            // Corrupt row: treat as absent so recovery can proceed.
+            warn!(
+                listener_id,
+                value = v,
+                "negative checkpoint found during monotonic write; treating as missing"
+            );
+            None
+        }
+        Some(v) => Some(v as u64),
+        None => None,
+    };
+
+    check_monotonic(current_u64, ledger)?;
+
+    if current_u64 == Some(ledger) {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
+    save_checkpoint_tx(&mut tx, listener_id, ledger).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Errors that can occur when persisting a monotonic checkpoint.
+#[derive(Debug)]
+pub enum SaveCheckpointError {
+    /// The attempted ledger would move the cursor backwards.
+    Regression(CheckpointRegression),
+    /// A database error occurred.
+    Database(sqlx::Error),
+}
+
+impl std::fmt::Display for SaveCheckpointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveCheckpointError::Regression(r) => write!(f, "{}", r),
+            SaveCheckpointError::Database(e) => write!(f, "database error: {}", e),
+        }
+    }
+}
+
+impl std::error::Error for SaveCheckpointError {}
+
+impl From<CheckpointRegression> for SaveCheckpointError {
+    fn from(r: CheckpointRegression) -> Self {
+        SaveCheckpointError::Regression(r)
+    }
+}
+
+impl From<sqlx::Error> for SaveCheckpointError {
+    fn from(e: sqlx::Error) -> Self {
+        SaveCheckpointError::Database(e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +324,62 @@ mod tests {
         let status = CheckpointStatus::Malformed("not a valid integer".to_string());
         let resolved = resolve_startup_checkpoint(&status, DEFAULT_LISTENER_ID, 100);
         assert_eq!(resolved, 100);
+    }
+
+    #[test]
+    fn test_check_monotonic_allows_first_write() {
+        assert!(check_monotonic(None, 1).is_ok());
+        assert!(check_monotonic(None, 0).is_ok());
+    }
+
+    #[test]
+    fn test_check_monotonic_allows_advance_and_idempotent_rewrite() {
+        assert!(check_monotonic(Some(10), 11).is_ok());
+        assert!(check_monotonic(Some(10), 10).is_ok());
+        assert!(check_monotonic(Some(10), 1_000_000).is_ok());
+    }
+
+    #[test]
+    fn test_check_monotonic_rejects_regression() {
+        let err = check_monotonic(Some(10), 9).unwrap_err();
+        assert_eq!(err.current, 10);
+        assert_eq!(err.attempted, 9);
+        assert!(err.to_string().contains("regression"));
+    }
+
+    #[test]
+    fn test_check_monotonic_sequence_never_regresses() {
+        // Simulate a soak run: many advances interleaved with restarts that
+        // re-resolve the startup checkpoint from persisted state.
+        let mut persisted: Option<u64> = None;
+        let mut last_resolved = 0u64;
+
+        for ledger in 1..=500u64 {
+            check_monotonic(persisted, ledger).expect("advancing checkpoint must be allowed");
+            persisted = Some(ledger);
+
+            // Restart: resolve from persisted state and assert no regression.
+            let status = CheckpointStatus::Valid(persisted.unwrap());
+            let resolved = resolve_startup_checkpoint(&status, DEFAULT_LISTENER_ID, 1);
+            assert!(resolved >= last_resolved, "checkpoint regressed across restart");
+            assert_eq!(resolved, ledger);
+            last_resolved = resolved;
+        }
+    }
+
+    #[test]
+    fn test_recovery_from_malformed_checkpoint_is_safe() {
+        let status = CheckpointStatus::Malformed("negative ledger sequence".to_string());
+        let resolved = resolve_startup_checkpoint(&status, DEFAULT_LISTENER_ID, 1);
+        assert_eq!(resolved, 1);
+        // After recovery, the first write must be accepted.
+        assert!(check_monotonic(None, resolved).is_ok());
+    }
+
+    #[test]
+    fn test_recovery_from_missing_checkpoint_is_safe() {
+        let resolved = resolve_startup_checkpoint(&CheckpointStatus::Missing, DEFAULT_LISTENER_ID, 1);
+        assert_eq!(resolved, 1);
+        assert!(check_monotonic(None, resolved).is_ok());
     }
 }

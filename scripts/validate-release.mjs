@@ -186,7 +186,227 @@ export function validateRelease(example) {
       'unsupported client version'
     );
   }
+
+  if (example.client_release_manifests != null) {
+    validateClientReleaseManifests(example.client_release_manifests, version, artifacts);
+  }
 }
+
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const RANGE_RE = /^(?:\^|~|>=|<=|>|<|=)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+function parseSemver(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
+  if (!match) {
+    return null;
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] || null,
+  };
+}
+
+function compareSemver(a, b) {
+  for (const key of ['major', 'minor', 'patch']) {
+    if (a[key] !== b[key]) {
+      return a[key] < b[key] ? -1 : 1;
+    }
+  }
+  if (a.prerelease === b.prerelease) {
+    return 0;
+  }
+  if (a.prerelease === null) {
+    return 1;
+  }
+  if (b.prerelease === null) {
+    return -1;
+  }
+  return a.prerelease < b.prerelease ? -1 : 1;
+}
+
+export function satisfiesRange(version, range) {
+  const parsedVersion = parseSemver(version);
+  requireCond(parsedVersion != null, `invalid version in range check: ${version}`);
+  requireCond(typeof range === 'string' && range.length > 0, 'invalid compatibility range');
+  requireCond(RANGE_RE.test(range), `unsupported compatibility range: ${range}`);
+
+  const operatorMatch = /^(\^|~|>=|<=|>|<|=)?(.*)$/.exec(range);
+  const operator = operatorMatch[1] || '=';
+  const bound = parseSemver(operatorMatch[2]);
+  requireCond(bound != null, `invalid compatibility range bound: ${range}`);
+
+  const cmp = compareSemver(parsedVersion, bound);
+  switch (operator) {
+    case '=':
+      return cmp === 0;
+    case '>':
+      return cmp > 0;
+    case '>=':
+      return cmp >= 0;
+    case '<':
+      return cmp < 0;
+    case '<=':
+      return cmp <= 0;
+    case '~': {
+      if (cmp < 0) {
+        return false;
+      }
+      return (
+        parsedVersion.major === bound.major && parsedVersion.minor === bound.minor
+      );
+    }
+    case '^': {
+      if (cmp < 0) {
+        return false;
+      }
+      if (bound.major > 0) {
+        return parsedVersion.major === bound.major;
+      }
+      if (bound.minor > 0) {
+        return parsedVersion.major === 0 && parsedVersion.minor === bound.minor;
+      }
+      return (
+        parsedVersion.major === 0 &&
+        parsedVersion.minor === 0 &&
+        parsedVersion.patch === bound.patch
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+function validateClientReleaseManifests(manifests, contractVersion, artifacts) {
+  requireCond(Array.isArray(manifests), 'client release manifests must be an array');
+  requireCond(manifests.length > 0, 'missing client release manifests');
+
+  const seenVersions = new Set();
+  const seenHashes = new Set();
+  const parsedVersions = [];
+
+  for (const manifest of manifests) {
+    requireCond(manifest != null && typeof manifest === 'object', 'invalid client release manifest');
+    requireCond(
+      manifest.manifest_version === 1,
+      'unsupported client release manifest version'
+    );
+    requireCond(
+      typeof manifest.package_name === 'string' && manifest.package_name.length > 0,
+      'missing client package name'
+    );
+    requireCond(
+      typeof manifest.package_version === 'string' && SEMVER_RE.test(manifest.package_version),
+      'invalid client package version'
+    );
+    requireCond(
+      !seenVersions.has(manifest.package_version),
+      'duplicate client package version'
+    );
+    seenVersions.add(manifest.package_version);
+
+    const parsed = parseSemver(manifest.package_version);
+    parsedVersions.push({ version: manifest.package_version, parsed });
+
+    requireCond(
+      typeof manifest.api_range === 'string' && manifest.api_range.length > 0,
+      'missing client API range'
+    );
+    requireCond(
+      RANGE_RE.test(manifest.api_range),
+      `unsupported client API range: ${manifest.api_range}`
+    );
+    requireCond(
+      typeof manifest.contract_range === 'string' && manifest.contract_range.length > 0,
+      'missing client contract range'
+    );
+    requireCond(
+      RANGE_RE.test(manifest.contract_range),
+      `unsupported client contract range: ${manifest.contract_range}`
+    );
+    requireCond(
+      satisfiesRange(contractVersion, manifest.contract_range),
+      'client contract range does not include release version'
+    );
+
+    requireCond(
+      manifest.schema_revision != null && Number.isInteger(manifest.schema_revision),
+      'missing client schema revision'
+    );
+    requireCond(
+      manifest.schema_revision >= 1,
+      'invalid client schema revision'
+    );
+    requireCond(
+      Array.isArray(manifest.readable_schema_revisions) &&
+        manifest.readable_schema_revisions.length > 0,
+      'missing client readable schema revisions'
+    );
+    requireCond(
+      manifest.readable_schema_revisions.includes(manifest.schema_revision),
+      'client schema revision not readable'
+    );
+    for (const revision of manifest.readable_schema_revisions) {
+      requireCond(
+        Number.isInteger(revision) && revision >= 1,
+        'invalid client readable schema revision'
+      );
+    }
+
+    requireCond(
+      typeof manifest.content_hash === 'string' &&
+        /^sha256:[0-9a-f]{64}$/.test(manifest.content_hash),
+      'invalid client content hash'
+    );
+    requireCond(
+      !seenHashes.has(manifest.content_hash),
+      'duplicate client content hash'
+    );
+    seenHashes.add(manifest.content_hash);
+
+    if (manifest.content_hex != null) {
+      requireCond(
+        typeof manifest.content_hex === 'string' && /^[0-9a-f]*$/.test(manifest.content_hex),
+        'invalid client content hex'
+      );
+      const computed =
+        'sha256:' +
+        crypto
+          .createHash('sha256')
+          .update(Buffer.from(manifest.content_hex, 'hex'))
+          .digest('hex');
+      requireCond(computed === manifest.content_hash, 'client content hash mismatch');
+    }
+
+    if (manifest.artifact_id != null) {
+      requireCond(
+        artifacts[manifest.artifact_id] != null,
+        'unknown client manifest artifact'
+      );
+    }
+
+    requireCond(
+      typeof manifest.retained === 'boolean',
+      'missing client manifest retention flag'
+    );
+  }
+
+  // Historical manifests must be retained: the newest version cannot be the only
+  // entry when more than one version is published, and every non-latest entry
+  // must be explicitly marked as retained for reproducibility.
+  parsedVersions.sort((a, b) => compareSemver(a.parsed, b.parsed));
+  const latest = parsedVersions[parsedVersions.length - 1].version;
+  for (const manifest of manifests) {
+    if (manifest.package_version !== latest) {
+      requireCond(
+        manifest.retained === true,
+        'historical client manifest must be retained'
+      );
+    }
+  }
+}
+=======
 
 const LINK_CHECK_DOCS = [
   'docs/maintainer-handbook.md',
@@ -346,6 +566,116 @@ export function runValidationSuite(targetFile) {
         console.log('PASS: rejected capability registry not generated from exact release artifact');
       }
     }
+  }
+
+  // Negative test cases: versioned client release manifests
+  if (example.client_release_manifests != null) {
+    const manifestCases = [
+      ['manifest_version', 2, 'unsupported client release manifest version'],
+      ['package_name', '', 'missing client package name'],
+      ['package_version', 'not-semver', 'invalid client package version'],
+      ['api_range', 'bogus', 'unsupported client API range: bogus'],
+      ['contract_range', 'bogus', 'unsupported client contract range: bogus'],
+      ['contract_range', '^9.0.0', 'client contract range does not include release version'],
+      ['schema_revision', 0, 'invalid client schema revision'],
+      ['schema_revision', null, 'missing client schema revision'],
+      ['readable_schema_revisions', [], 'missing client readable schema revisions'],
+      ['readable_schema_revisions', [2], 'client schema revision not readable'],
+      ['content_hash', 'not-a-hash', 'invalid client content hash'],
+      ['retained', null, 'missing client manifest retention flag'],
+    ];
+
+    for (const [key, value, expected] of manifestCases) {
+      const changed = JSON.parse(JSON.stringify(example));
+      changed.client_release_manifests[0][key] = value;
+      try {
+        validateRelease(changed);
+      } catch (err) {
+        requireCond(err.message === expected, `unexpected rejection: ${err.message}`);
+        console.log(`PASS: rejected ${expected}`);
+      }
+    }
+
+    // Duplicate package version must be rejected
+    {
+      const changed = JSON.parse(JSON.stringify(example));
+      const dup = JSON.parse(JSON.stringify(changed.client_release_manifests[0]));
+      dup.content_hash = 'sha256:' + '1'.repeat(64);
+      delete dup.content_hex;
+      changed.client_release_manifests.push(dup);
+      try {
+        validateRelease(changed);
+      } catch (err) {
+        requireCond(
+          err.message === 'duplicate client package version',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected duplicate client package version');
+      }
+    }
+
+    // Duplicate content hash must be rejected
+    {
+      const changed = JSON.parse(JSON.stringify(example));
+      const dup = JSON.parse(JSON.stringify(changed.client_release_manifests[0]));
+      dup.package_version = '9.9.9';
+      dup.retained = true;
+      changed.client_release_manifests.push(dup);
+      try {
+        validateRelease(changed);
+      } catch (err) {
+        requireCond(
+          err.message === 'duplicate client content hash',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected duplicate client content hash');
+      }
+    }
+
+    // Content hash mismatch against provided hex must be rejected
+    {
+      const changed = JSON.parse(JSON.stringify(example));
+      changed.client_release_manifests[0].content_hex = '00'.repeat(32);
+      try {
+        validateRelease(changed);
+      } catch (err) {
+        requireCond(
+          err.message === 'client content hash mismatch',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected client content hash mismatch');
+      }
+    }
+
+    // Historical manifest must be retained
+    {
+      const changed = JSON.parse(JSON.stringify(example));
+      const older = JSON.parse(JSON.stringify(changed.client_release_manifests[0]));
+      older.package_version = '0.0.1';
+      older.content_hash = 'sha256:' + '2'.repeat(64);
+      delete older.content_hex;
+      older.retained = false;
+      changed.client_release_manifests.push(older);
+      try {
+        validateRelease(changed);
+      } catch (err) {
+        requireCond(
+          err.message === 'historical client manifest must be retained',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected unretained historical client manifest');
+      }
+    }
+
+    // Compatibility range checks
+    requireCond(satisfiesRange('1.2.3', '^1.0.0'), 'range check failed: ^1.0.0');
+    requireCond(!satisfiesRange('2.0.0', '^1.0.0'), 'range check failed: ^1.0.0 upper');
+    requireCond(satisfiesRange('1.2.3', '~1.2.0'), 'range check failed: ~1.2.0');
+    requireCond(!satisfiesRange('1.3.0', '~1.2.0'), 'range check failed: ~1.2.0 upper');
+    requireCond(satisfiesRange('1.2.3', '>=1.0.0'), 'range check failed: >=1.0.0');
+    requireCond(!satisfiesRange('0.9.0', '>=1.0.0'), 'range check failed: >=1.0.0 lower');
+    requireCond(satisfiesRange('0.1.0-rc.1', '^0.1.0'), 'range check failed: prerelease');
+    console.log('PASS: compatibility range checks');
   }
 
   // Negative test cases: frontend provenance and artifact digest policy

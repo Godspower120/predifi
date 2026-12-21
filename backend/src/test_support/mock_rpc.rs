@@ -16,7 +16,6 @@ use tokio::{
     sync::{oneshot, Mutex},
     task::JoinHandle,
 };
-use std::sync::Arc;
 use std::time::Duration;
 
 /// A running mock RPC server that can be cleanly shut down after a test.
@@ -24,6 +23,112 @@ pub struct MockRpcServer {
     url: String,
     shutdown_tx: oneshot::Sender<()>,
     handle: JoinHandle<()>,
+    fault: FaultHandle,
+    stream: Arc<EventStreamState>,
+}
+
+/// Configuration for the synthetic multi-day event stream served by the mock.
+///
+/// The stream is deterministic: for every ledger in `[start_ledger, end_ledger]`
+/// the mock emits `events_per_ledger` synthetic contract events. This lets the
+/// replay soak test exercise long-horizon ingestion (thousands of ledgers) with
+/// no external network access and reproducible checkpoints.
+#[derive(Clone, Debug)]
+pub struct EventStreamConfig {
+    /// First ledger served (inclusive).
+    pub start_ledger: u32,
+    /// Last ledger served (inclusive).
+    pub end_ledger: u32,
+    /// Number of synthetic events emitted per ledger.
+    pub events_per_ledger: usize,
+    /// Maximum number of ledgers returned in a single `getEvents` page.
+    pub page_size: u32,
+}
+
+impl Default for EventStreamConfig {
+    fn default() -> Self {
+        Self {
+            start_ledger: 1,
+            end_ledger: 1_000,
+            events_per_ledger: 2,
+            page_size: 100,
+        }
+    }
+}
+
+impl EventStreamConfig {
+    /// Total number of ledgers covered by the stream.
+    pub fn ledger_count(&self) -> u32 {
+        self.end_ledger
+            .saturating_sub(self.start_ledger)
+            .saturating_add(1)
+    }
+
+    /// Total number of events the stream will serve.
+    pub fn total_events(&self) -> usize {
+        self.ledger_count() as usize * self.events_per_ledger
+    }
+}
+
+/// Mutable state backing the synthetic event stream.
+///
+/// Tracks how many `getEvents` pages have been served so tests can assert that
+/// restarts resume from the last acknowledged cursor rather than replaying from
+/// the beginning.
+struct EventStreamState {
+    config: EventStreamConfig,
+    pages_served: std::sync::atomic::AtomicU64,
+}
+
+impl EventStreamState {
+    fn new(config: EventStreamConfig) -> Self {
+        Self {
+            config,
+            pages_served: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn pages_served(&self) -> u64 {
+        self.pages_served.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Build a page of events starting at `from_ledger` (inclusive).
+    ///
+    /// Returns `(events, next_cursor)` where `next_cursor` is `None` once the
+    /// end of the stream has been reached.
+    fn page(&self, from_ledger: u32) -> (Vec<serde_json::Value>, Option<u32>) {
+        self.pages_served
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let start = from_ledger.max(self.config.start_ledger);
+        if start > self.config.end_ledger {
+            return (Vec::new(), None);
+        }
+        let end = start
+            .saturating_add(self.config.page_size.saturating_sub(1))
+            .min(self.config.end_ledger);
+
+        let mut events = Vec::new();
+        for ledger in start..=end {
+            for idx in 0..self.config.events_per_ledger {
+                events.push(serde_json::json!({
+                    "ledger": ledger,
+                    "index": idx,
+                    "id": format!("evt-{ledger}-{idx}"),
+                    "type": "contract",
+                    "payload": {
+                        "ledger": ledger,
+                        "seq": idx,
+                    },
+                }));
+            }
+        }
+        let next_cursor = if end >= self.config.end_ledger {
+            None
+        } else {
+            Some(end + 1)
+        };
+        (events, next_cursor)
+    }
 }
 
 /// A single archived oracle provider vector.
@@ -96,6 +201,11 @@ impl MockRpcServer {
 
     /// Bind an ephemeral port and start with an initial fault mode.
     pub async fn start_with_fault(initial: RpcFault) -> Self {
+        Self::start_with_stream(initial, EventStreamConfig::default()).await
+    }
+
+    /// Bind an ephemeral port and serve a configured synthetic event stream.
+    pub async fn start_with_stream(initial: RpcFault, stream: EventStreamConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to bind mock RPC listener");
@@ -109,6 +219,8 @@ impl MockRpcServer {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let vectors = Arc::new(load_oracle_vectors());
+        let stream_state = Arc::new(EventStreamState::new(stream));
+        let stream_for_loop = Arc::clone(&stream_state);
 
         let handle = tokio::spawn(async move {
             loop {
@@ -118,8 +230,9 @@ impl MockRpcServer {
                         if let Ok((mut socket, _)) = result {
                             let vectors = Arc::clone(&vectors);
                             let fault = fault_for_loop.clone();
+                            let stream = Arc::clone(&stream_for_loop);
                             tokio::spawn(async move {
-                                let mut buf = [0u8; 1024];
+                                let mut buf = [0u8; 4096];
                                 let _ = socket.read(&mut buf).await;
                                 let request = String::from_utf8_lossy(&buf);
                                 let mode = fault.get().await;
@@ -157,10 +270,18 @@ impl MockRpcServer {
                                         "result": vector.raw_response,
                                     })
                                     .to_string(),
-                                    None => {
-                                        r#"{"jsonrpc":"2.0","id":1,"result":{"status":"healthy"}}"#
-                                            .to_string()
-                                    }
+                                    None => match select_event_page(&request, &stream) {
+                                        Some(result) => serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 1,
+                                            "result": result,
+                                        })
+                                        .to_string(),
+                                        None => {
+                                            r#"{"jsonrpc":"2.0","id":1,"result":{"status":"healthy"}}"#
+                                                .to_string()
+                                        }
+                                    },
                                 };
                                 let response = format!(
                                     "HTTP/1.1 200 OK\r\n\
@@ -185,12 +306,24 @@ impl MockRpcServer {
             url,
             shutdown_tx,
             handle,
+            fault,
+            stream: stream_state,
         }
     }
 
     /// Obtain a handle to mutate fault mode while the server is running.
     pub fn fault_handle(&self) -> FaultHandle {
         self.fault.clone()
+    }
+
+    /// Number of `getEvents` pages served since the server started.
+    pub fn pages_served(&self) -> u64 {
+        self.stream.pages_served()
+    }
+
+    /// Total number of synthetic events the configured stream will serve.
+    pub fn total_events(&self) -> usize {
+        self.stream.config.total_events()
     }
 
     /// Serve a specific archived vector by id, regardless of request body.
@@ -230,6 +363,33 @@ fn select_vector(request: &str, vectors: &[OracleVector]) -> Option<&OracleVecto
             .and_then(|value| value.as_str())
             == Some(method)
     })
+}
+
+/// Serve a page of the synthetic event stream for `getEvents` requests.
+///
+/// The cursor is taken from `params.cursor` (or `params.fromLedger`), defaulting
+/// to the stream's first ledger. Returns `None` for any other method so the
+/// caller can fall back to the health payload.
+fn select_event_page(request: &str, stream: &EventStreamState) -> Option<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_str(request).ok()?;
+    let method = parsed.get("method")?.as_str()?;
+    if method != "getEvents" {
+        return None;
+    }
+    let params = parsed.get("params");
+    let from_ledger = params
+        .and_then(|p| p.get("cursor").or_else(|| p.get("fromLedger")))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or(stream.config.start_ledger);
+
+    let (events, next_cursor) = stream.page(from_ledger);
+    Some(serde_json::json!({
+        "events": events,
+        "cursor": next_cursor,
+        "startLedger": stream.config.start_ledger,
+        "endLedger": stream.config.end_ledger,
+    }))
 }
 
 #[cfg(test)]
@@ -366,6 +526,135 @@ mod tests {
         assert!(result.is_err());
         mock.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn mock_rpc_serves_multi_day_event_stream_without_loss() {
+        let config = EventStreamConfig {
+            start_ledger: 100,
+            end_ledger: 100 + 3 * 24 * 60 - 1, // three days of ledgers
+            events_per_ledger: 2,
+            page_size: 500,
+        };
+        let expected_total = config.total_events();
+        let mock = MockRpcServer::start_with_stream(RpcFault::None, config.clone()).await;
+        assert_eq!(mock.total_events(), expected_total);
+
+        let client = reqwest::Client::new();
+        let mut cursor = Some(config.start_ledger);
+        let mut seen = Vec::new();
+        let mut last_ledger = 0u32;
+
+        while let Some(from) = cursor {
+            let response = client
+                .post(mock.url())
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getEvents",
+                    "params": { "cursor": from }
+                }))
+                .send()
+                .await
+                .expect("request should succeed");
+            assert!(response.status().is_success());
+            let body: serde_json::Value = response.json().await.expect("valid JSON body");
+            let result = body.get("result").expect("result present");
+            let events = result
+                .get("events")
+                .and_then(|v| v.as_array())
+                .expect("events array");
+            for event in events {
+                let ledger = event
+                    .get("ledger")
+                    .and_then(|v| v.as_u64())
+                    .expect("ledger present") as u32;
+                assert!(
+                    ledger >= last_ledger,
+                    "ledgers must be monotonic: {ledger} < {last_ledger}"
+                );
+                last_ledger = ledger;
+                seen.push(event.get("id").and_then(|v| v.as_str()).unwrap().to_string());
+            }
+            cursor = result
+                .get("cursor")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+        }
+
+        assert_eq!(seen.len(), expected_total, "no events may be lost");
+        let unique: std::collections::HashSet<_> = seen.iter().collect();
+        assert_eq!(unique.len(), expected_total, "no duplicate events");
+        assert_eq!(last_ledger, config.end_ledger);
+        assert!(mock.pages_served() >= 1);
         mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mock_rpc_event_stream_recovers_after_fault_and_restart() {
+        let config = EventStreamConfig {
+            start_ledger: 1,
+            end_ledger: 50,
+            events_per_ledger: 1,
+            page_size: 10,
+        };
+        let mock = MockRpcServer::start_with_stream(RpcFault::Throttle, config.clone()).await;
+        let fault = mock.fault_handle();
+        let client = reqwest::Client::new();
+
+        // First page is throttled.
+        let throttled = client
+            .post(mock.url())
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getEvents",
+                "params": { "cursor": 1 }
+            }))
+            .send()
+            .await
+            .expect("request should complete");
+        assert_eq!(throttled.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        // Recover and fetch the first page.
+        fault.set(RpcFault::None).await;
+        let first: serde_json::Value = client
+            .post(mock.url())
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getEvents",
+                "params": { "cursor": 1 }
+            }))
+            .send()
+            .await
+            .expect("request should succeed")
+            .json()
+            .await
+            .expect("valid JSON body");
+        let cursor = first["result"]["cursor"].as_u64().expect("cursor present") as u32;
+        assert_eq!(cursor, 11, "cursor must advance past the served page");
+
+        // Simulate a restart: shut down and start a fresh server, then resume
+        // from the persisted cursor. No events before the cursor are replayed.
+        mock.shutdown().await;
+        let restarted = MockRpcServer::start_with_stream(RpcFault::None, config.clone()).await;
+        let resumed: serde_json::Value = client
+            .post(restarted.url())
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getEvents",
+                "params": { "cursor": cursor }
+            }))
+            .send()
+            .await
+            .expect("request should succeed")
+            .json()
+            .await
+            .expect("valid JSON body");
+        let events = resumed["result"]["events"].as_array().expect("events array");
+        let first_ledger = events[0]["ledger"].as_u64().expect("ledger present") as u32;
+        assert_eq!(first_ledger, cursor, "resume must start at the persisted cursor");
+        restarted.shutdown().await;
     }
 }

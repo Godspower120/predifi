@@ -2158,6 +2158,102 @@ mod tests {
         assert_eq!(committed, vec![1, 2], "restart stops further commits");
     }
 
+    // ── ledger burst simulation (#474) ─────────────────────────────────────
+
+    /// Deterministic, bounded ledger-burst simulation: a burst of synthetic
+    /// ledger events (including redeliveries with reassigned provider ids) is
+    /// pushed through the dedupe/indexing path while a concurrent WS broadcast
+    /// consumer drains the same events. Asserts that every distinct event is
+    /// projected exactly once (no duplicate projections) and none are dropped
+    /// under burst conditions.
+    #[tokio::test]
+    async fn ledger_burst_projects_each_event_once_without_drops() {
+        const BURST_LEDGERS: u64 = 24;
+        const EVENTS_PER_LEDGER: u32 = 8;
+        const REDELIVERY_FACTOR: usize = 2;
+
+        // Build the burst: each ledger carries EVENTS_PER_LEDGER distinct
+        // events, each delivered REDELIVERY_FACTOR times with a fresh opaque
+        // provider id to simulate RPC redelivery under load.
+        let mut burst: Vec<StellarEvent> = Vec::new();
+        let mut expected_keys: HashSet<String> = HashSet::new();
+        for ledger in 1..=BURST_LEDGERS {
+            for pos in 0..EVENTS_PER_LEDGER {
+                let tx = format!("tx-{ledger}-{pos}");
+                for copy in 0..REDELIVERY_FACTOR {
+                    let event = identity_event(
+                        ledger,
+                        Some(&tx),
+                        Some(0),
+                        Some(pos),
+                        &format!("provider-{ledger}-{pos}-{copy}"),
+                    );
+                    if copy == 0 {
+                        expected_keys.insert(event_identity_for("testnet", &event).unwrap().key);
+                    }
+                    burst.push(event);
+                }
+            }
+        }
+        assert_eq!(
+            burst.len(),
+            (BURST_LEDGERS as usize) * (EVENTS_PER_LEDGER as usize) * REDELIVERY_FACTOR
+        );
+
+        // Concurrent WS broadcast path: a bounded channel stands in for the
+        // EventBus so the consumer drains broadcasts while the burst is
+        // deduped and projected.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let consumer = tokio::spawn(async move {
+            let mut received: Vec<String> = Vec::new();
+            while let Some(key) = rx.recv().await {
+                received.push(key);
+            }
+            received
+        });
+
+        // Dedupe/indexing path: collapse redeliveries, then project each
+        // surviving event exactly once, broadcasting its canonical key.
+        let (unique, duplicates) = dedupe_batch("testnet", &burst);
+        assert_eq!(
+            duplicates,
+            burst.len() - expected_keys.len(),
+            "every redelivery must be collapsed as a duplicate"
+        );
+        assert_eq!(
+            unique.len(),
+            expected_keys.len(),
+            "no distinct event may be dropped by dedupe"
+        );
+
+        let mut projected: HashSet<String> = HashSet::new();
+        for event in &unique {
+            let key = event_identity_for("testnet", event).unwrap().key;
+            assert!(
+                projected.insert(key.clone()),
+                "event {key} must not be projected twice"
+            );
+            tx.send(key).await.expect("broadcast consumer alive");
+        }
+        drop(tx);
+
+        let received = consumer.await.expect("consumer task completes");
+        assert_eq!(
+            projected, expected_keys,
+            "projected set must equal the distinct burst events"
+        );
+        assert_eq!(
+            received.len(),
+            expected_keys.len(),
+            "WS broadcast must deliver one message per distinct event"
+        );
+        let received_set: HashSet<String> = received.into_iter().collect();
+        assert_eq!(
+            received_set, expected_keys,
+            "WS broadcast must not drop or duplicate events under burst"
+        );
+    }
+
     /// A replay soak over multi-day ledgers must keep the checkpoint strictly
     /// monotonic and never lose an event across simulated restarts: every
     /// event is projected exactly once even when the worker restarts after a

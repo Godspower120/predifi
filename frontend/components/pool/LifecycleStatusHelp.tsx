@@ -16,7 +16,15 @@ export interface LifecycleStatusHelpProps {
   className?: string;
   /** When true, announces status changes via the live region. Defaults to true. */
   announceChanges?: boolean;
+  /**
+   * Optional clock override returning the current time in milliseconds since
+   * the epoch. Intended for deterministic tests of deadline boundaries; when
+   * omitted the component uses `Date.now()`.
+   */
+  now?: () => number;
 }
+
+export type DeadlineState = 'none' | 'before' | 'at' | 'after';
 
 /**
  * Renders a market lifecycle status label with an accessible help popover
@@ -31,6 +39,7 @@ export function LifecycleStatusHelp({
   label,
   className,
   announceChanges = true,
+  now: nowOverride,
 }: LifecycleStatusHelpProps) {
   const [open, setOpen] = useState(false);
   const wrapperRef = useRef<HTMLSpanElement | null>(null);
@@ -97,6 +106,34 @@ export function LifecycleStatusHelp({
     previousStatusRef.current = status;
   }, [status, copy.announcement, announce, announceChanges]);
 
+  // Deterministic deadline boundary tracking. When the catalog copy for the
+  // current status carries a deadline, we evaluate it against a controllable
+  // clock (injectable via `now` for tests) so that "before", "at", and "after"
+  // the deadline can be asserted without relying on sleeps or wall-clock time.
+  const [clockTick, setClockTick] = useState(0);
+  const now = typeof nowOverride === 'function' ? nowOverride() : Date.now();
+  const deadline = copy.deadline ?? null;
+  const deadlineState = useMemo<DeadlineState>(() => {
+    if (!deadline) return 'none';
+    const deadlineMs = new Date(deadline).getTime();
+    if (Number.isNaN(deadlineMs)) return 'none';
+    if (now < deadlineMs) return 'before';
+    if (now === deadlineMs) return 'at';
+    return 'after';
+  }, [deadline, now, clockTick]);
+
+  // Re-evaluate the deadline boundary on a timer only when a real clock is in
+  // use. Tests inject `now` and drive re-renders directly, so no timers fire.
+  useEffect(() => {
+    if (!deadline || typeof nowOverride === 'function') return;
+    const deadlineMs = new Date(deadline).getTime();
+    if (Number.isNaN(deadlineMs)) return;
+    const delay = deadlineMs - Date.now();
+    if (delay <= 0) return;
+    const timer = setTimeout(() => setClockTick((tick) => tick + 1), delay);
+    return () => clearTimeout(timer);
+  }, [deadline, nowOverride]);
+
   // Close the popover on outside click and Escape.
   useEffect(() => {
     if (!open) return;
@@ -136,6 +173,7 @@ export function LifecycleStatusHelp({
       className={['lifecycle-status-help', className].filter(Boolean).join(' ')}
       data-status={status}
       data-unknown={isUnknown ? 'true' : undefined}
+      data-deadline-state={deadlineState}
     >
       <span className="lifecycle-status-help__label">{visibleLabel}</span>
       <button
@@ -190,6 +228,20 @@ export function LifecycleStatusHelp({
               </span>
             </span>
           ))}
+          {deadline && deadlineState !== 'none' && (
+            <span
+              className="lifecycle-status-help__section"
+              data-policy="deadline"
+              data-deadline-state={deadlineState}
+            >
+              <span className="lifecycle-status-help__section-heading">
+                {copy.deadlineHeading ?? copy.nextTransitionHeading}
+              </span>
+              <span className="lifecycle-status-help__section-body">
+                {copy.deadlineBody ?? deadline}
+              </span>
+            </span>
+          )}
           <span className="lifecycle-status-help__section">
             <span className="lifecycle-status-help__section-heading">
               {copy.sourceHeading}

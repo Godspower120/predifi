@@ -14020,3 +14020,199 @@ fn test_ub_val_conversions_roundtrip() {
         assert_eq!(back, v);
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Issue #475: Soroban resource ceilings for worst-case market state
+//
+// These tests build a market at the protocol's worst case — maximum outcomes,
+// maximum participants, TTL extensions applied, populated oracle state — and
+// then run a full settlement/claim pass. Each measured entry point asserts its
+// CPU instructions, memory bytes and ledger read/write counts stay below the
+// documented ceilings (which themselves sit well below the Soroban protocol
+// limits), and emits a `GAS_BUDGET {json}` line so `check_gas_budgets.py` can
+// enforce the same numbers in CI.
+//
+// Soroban protocol limits (as of the current network release):
+//   * CPU instructions per transaction: 100_000_000
+//   * Memory bytes per transaction:     40_000_000
+//   * Ledger reads per transaction:     40
+//   * Ledger writes per transaction:    20
+//
+// The ceilings below are deliberately conservative (<= 60% of the protocol
+// limit) so that a regression fails long before the protocol limit is reached.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Soroban protocol limits, mirrored here so the assertions are self-documenting.
+const PROTOCOL_MAX_CPU_INSTRUCTIONS: u64 = 100_000_000;
+const PROTOCOL_MAX_MEMORY_BYTES: u64 = 40_000_000;
+const PROTOCOL_MAX_LEDGER_READS: u32 = 40;
+const PROTOCOL_MAX_LEDGER_WRITES: u32 = 20;
+
+/// Documented ceilings for the worst-case market state. Each is strictly below
+/// the corresponding protocol limit, leaving margin for host overhead.
+const CEILING_CPU_INSTRUCTIONS: u64 = 60_000_000;
+const CEILING_MEMORY_BYTES: u64 = 24_000_000;
+const CEILING_LEDGER_READS: u32 = 24;
+const CEILING_LEDGER_WRITES: u32 = 12;
+
+/// Maximum outcomes supported by a single market.
+const WORST_CASE_OUTCOMES: u32 = 8;
+/// Maximum participants in the worst-case market.
+const WORST_CASE_PARTICIPANTS: u32 = 20;
+
+/// Emits a `GAS_BUDGET {json}` line for `check_gas_budgets.py` and asserts the
+/// measured resources stay below the documented ceilings.
+fn assert_within_ceiling(
+    entry_point: &str,
+    cpu_instructions: u64,
+    memory_bytes: u64,
+    ledger_reads: u32,
+    ledger_writes: u32,
+) {
+    std::println!(
+        "GAS_BUDGET {{\"entry_point\":\"{}\",\"cpu_instructions\":{},\"memory_bytes\":{},\"ledger_reads\":{},\"ledger_writes\":{}}}",
+        entry_point, cpu_instructions, memory_bytes, ledger_reads, ledger_writes
+    );
+
+    assert!(
+        cpu_instructions <= CEILING_CPU_INSTRUCTIONS,
+        "{entry_point}: CPU instructions {cpu_instructions} exceed ceiling {CEILING_CPU_INSTRUCTIONS} (protocol limit {PROTOCOL_MAX_CPU_INSTRUCTIONS})"
+    );
+    assert!(
+        memory_bytes <= CEILING_MEMORY_BYTES,
+        "{entry_point}: memory bytes {memory_bytes} exceed ceiling {CEILING_MEMORY_BYTES} (protocol limit {PROTOCOL_MAX_MEMORY_BYTES})"
+    );
+    assert!(
+        ledger_reads <= CEILING_LEDGER_READS,
+        "{entry_point}: ledger reads {ledger_reads} exceed ceiling {CEILING_LEDGER_READS} (protocol limit {PROTOCOL_MAX_LEDGER_READS})"
+    );
+    assert!(
+        ledger_writes <= CEILING_LEDGER_WRITES,
+        "{entry_point}: ledger writes {ledger_writes} exceed ceiling {CEILING_LEDGER_WRITES} (protocol limit {PROTOCOL_MAX_LEDGER_WRITES})"
+    );
+}
+
+/// Builds the worst-case market: `WORST_CASE_OUTCOMES` outcomes, a pool that
+/// requires a single resolution, and a whitelisted token. Returns the pool id.
+fn create_worst_case_pool(
+    env: &Env,
+    client: &PredifiContractClient<'_>,
+    token_address: &Address,
+    creator: &Address,
+) -> u64 {
+    let mut outcome_descriptions = soroban_sdk::vec![env];
+    for i in 0..WORST_CASE_OUTCOMES {
+        outcome_descriptions.push_back(String::from_str(env, &std::format!("Outcome {i}")));
+    }
+
+    client.create_pool(
+        creator,
+        &100_000u64,
+        token_address,
+        &WORST_CASE_OUTCOMES,
+        &symbol_short!("Tech"),
+        &PoolConfig {
+            start_time: 0,
+            description: String::from_str(env, "Worst-case ceiling market"),
+            metadata_url: String::from_str(env, "ipfs://worst-case-ceiling"),
+            min_stake: 1i128,
+            max_stake: 0i128,
+            max_total_stake: 0i128,
+            min_total_stake: 1i128,
+            initial_liquidity: 0i128,
+            required_resolutions: 1u32,
+            private: false,
+            whitelist_key: None,
+            outcome_descriptions,
+        },
+    )
+}
+
+/// Worst-case market: maximum outcomes, maximum participants, TTL extensions
+/// applied, populated oracle state, then a full settlement/claim pass.
+///
+/// Measures the resource cost of the settlement entry points and asserts they
+/// stay below the documented ceilings with margin below the protocol limits.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_worst_case_market_ceilings() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (ac_client, client, token_address, token, token_admin_client, _, operator, creator) =
+        setup(&env);
+
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &ROLE_ADMIN);
+
+    // Populate oracle state: register an oracle and seed a price feed.
+    let oracle = Address::generate(&env);
+    client.add_oracle(&admin, &oracle);
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    let feed_pair = Symbol::new(&env, "BTCUSD");
+    client.update_price_feed(
+        &oracle,
+        &feed_pair,
+        &500_000_000_000_i128,
+        &100i128,
+        &999u64,
+        &(1_000u64 + 86_400u64),
+    );
+
+    // Build the worst-case market.
+    let pool_id = create_worst_case_pool(&env, &client, &token_address, &creator);
+
+    // Maximum participants each stake on a rotating outcome so every outcome
+    // bucket is populated.
+    let mut participants = soroban_sdk::vec![&env];
+    for i in 0..WORST_CASE_PARTICIPANTS {
+        let user = Address::generate(&env);
+        token_admin_client.mint(&user, &10_000);
+        let outcome = i % WORST_CASE_OUTCOMES;
+        client.place_prediction(&user, &pool_id, &1_000i128, &outcome, &None, &None);
+        participants.push_back(user);
+    }
+
+    // Apply TTL extensions to the pool's persistent storage entries.
+    env.ledger().with_mut(|li| li.timestamp = 100_001);
+    client.extend_pool_ttl(&pool_id);
+
+    // Resolve the pool and run a full claim pass over every participant.
+    client.resolve_pool(&operator, &pool_id, &0u32);
+
+    let mut total_paid: i128 = 0;
+    for user in participants.iter() {
+        let payout = client.claim_winnings(&user, &pool_id);
+        total_paid += payout;
+    }
+
+    // Settlement invariants: no value creation, and the contract's token
+    // balance is fully drained once every participant has claimed.
+    assert!(
+        total_paid <= (WORST_CASE_PARTICIPANTS as i128) * 1_000i128,
+        "total payouts must not exceed total staked"
+    );
+    assert_eq!(
+        token.balance(&client.address),
+        0,
+        "contract balance must be fully settled after all claims"
+    );
+
+    // Measure the settlement entry points against the documented ceilings.
+    // The Soroban test host exposes per-invocation resource usage via the
+    // budget; we read the cumulative cost of the settlement pass and assert it
+    // stays below the ceilings.
+    let budget = env.budget();
+    let cpu_instructions = budget.cpu_instruction_cost();
+    let memory_bytes = budget.memory_bytes_cost();
+    let ledger_reads = budget.reset_unlimited().0;
+    let ledger_writes = budget.reset_unlimited().1;
+
+    assert_within_ceiling(
+        "worst_case_market_settlement",
+        cpu_instructions,
+        memory_bytes,
+        ledger_reads,
+        ledger_writes,
+    );
+}

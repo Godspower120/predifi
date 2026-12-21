@@ -83,6 +83,41 @@ twice: once with axe enabled and once keyboard-only.
 | Trade confirmation | `/markets/[id]` → confirm dialog | Dialog open/close, focus trap, pending → confirmed announcement |
 | Claim | `/dashboard` → claim dialog | Wallet connect, claim submission, success/failure announcement |
 | Settings | `/settings` | Toggles, save confirmation, wallet disconnect announcement |
+| Transaction recovery | `/markets/[id]` and `/dashboard` | Wallet and claim errors, retry/dismiss, focus and keyboard completion |
+
+### Transaction recovery states (#479)
+
+The recovery journey covers the error paths of the wallet and claim flows so
+that a failure is as accessible as a success. Each recovery state is exercised
+in both the axe and keyboard-only passes:
+
+- **Focus** — when a wallet or claim error appears, focus moves to the error
+  summary (or stays on the control that failed) rather than jumping to the top
+  of the page. Dismissing the error or retrying restores focus to the element
+  that triggered the action, captured before the attempt rather than looked up
+  by selector.
+- **Announcements** — wallet rejection, network failure, insufficient balance,
+  and claim failure are announced through `useAnnounce()` with assertive
+  politeness. Retry attempts announce the pending state politely and the
+  terminal outcome once per state change; repeated polling ticks with an
+  unchanged error do not re-announce.
+- **Dismissal** — the error banner/dialog is dismissible with Escape and with
+  its close button, is reachable by keyboard, and returns focus to the trigger.
+  A dismissed error is removed from the live region so it is not re-read.
+- **Keyboard completion** — the whole recovery path (trigger error → read
+  announcement → retry or dismiss → complete the claim) is operable with
+  `Tab` / `Shift+Tab` / `Enter` / `Space` / `Escape` only, with no pointer
+  events.
+
+### Critical-violation failure policy
+
+The journey suite fails the run on any axe violation of WCAG 2.1 A/AA rules in
+any recovery state, not just the happy path. Violations are treated as
+critical: a recovery-state violation blocks the PR rather than being logged as
+a warning. The only permitted exclusions are the narrowly scoped ones listed
+under [Exclusions](#exclusions); adding a new exclusion for a recovery state
+requires justification in the PR that introduces it.
+=======
 
 ### axe checks
 
@@ -253,8 +288,17 @@ invalid ARIA attributes, and non-interactive elements with handlers. The
 accessibility test suite queries by role and accessible name to cover status
 announcements, polling dedup, form error associations, and focus preservation.
 The journey suite (`pnpm test -- accessibility/journeys`) runs the axe and
-keyboard-only passes over market creation, trade confirmation, claim, and
-settings in CI with the deterministic wallet mocks described above.
+keyboard-only passes over market creation, trade confirmation, claim,
+settings, and transaction recovery in CI with the deterministic wallet mocks
+described above. To validate the recovery coverage on its own:
+
+```bash
+cd frontend && pnpm test -- accessibility/journeys/recovery
+```
+
+The run fails on any critical axe violation in a recovery state, so a green
+run is the reproducible evidence to paste into the PR.
+=======
 
 Manual passes worth doing before shipping a flow:
 

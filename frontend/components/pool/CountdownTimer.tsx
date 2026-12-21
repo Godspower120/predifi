@@ -20,6 +20,17 @@ export interface CountdownTimerProps {
   onExpire?: () => void;
   /** Fired once when the claim deadline (including extensions) is reached. */
   onClaimDeadlineReached?: () => void;
+  /**
+   * Injectable clock returning the current time in milliseconds since the Unix
+   * epoch. Defaults to `Date.now`. Tests can pass a controllable clock to drive
+   * the countdown deterministically without sleeps.
+   */
+  now?: () => number;
+  /**
+   * Poll interval in milliseconds for re-reading the clock. Defaults to 1_000.
+   * Set to `0` to disable polling (useful when the clock is driven externally).
+   */
+  tickIntervalMs?: number;
 }
 
 function parts(remaining: number) {
@@ -50,8 +61,10 @@ export function CountdownTimer({
   className,
   onExpire,
   onClaimDeadlineReached,
+  now: readNow = Date.now,
+  tickIntervalMs = 1_000,
 }: CountdownTimerProps) {
-  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  const [now, setNow] = useState(() => Math.floor(readNow() / 1000));
 
   const effectiveDeadline = extendedClaimDeadline ?? claimDeadline;
   const hasClaimDeadline = typeof effectiveDeadline === "number";
@@ -67,9 +80,14 @@ export function CountdownTimer({
   const claimDeadlineReached = hasClaimDeadline && expired;
 
   useEffect(() => {
-    const id = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1_000);
+    setNow(Math.floor(readNow() / 1000));
+    if (tickIntervalMs <= 0) return;
+    const id = setInterval(
+      () => setNow(Math.floor(readNow() / 1000)),
+      tickIntervalMs,
+    );
     return () => clearInterval(id);
-  }, []);
+  }, [readNow, tickIntervalMs]);
 
   useEffect(() => {
     if (poolClosed) onExpire?.();

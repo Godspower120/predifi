@@ -129,6 +129,29 @@ impl From<RevocationError> for JwtVerifyError {
 /// link's own expiry always bounds the window further.
 const DIGEST_UNSUBSCRIBE_TTL_CAP_SECS: u64 = 7 * 24 * 3_600;
 
+/// Redis key prefix for signed-message nonce single-use records (#487).
+const SIGNED_NONCE_PREFIX: &str = "signed:nonce:";
+
+/// Cap on the Redis TTL used for signed-message nonce records. The signed
+/// message's own expiry always bounds the window further.
+const SIGNED_NONCE_TTL_CAP_SECS: u64 = 24 * 3_600;
+
+/// Extra lifetime of a durable signed-message nonce record past its expiry,
+/// matching the single-token revocation grace so a purged record can never
+/// revive an expired message.
+pub const SIGNED_NONCE_GRACE_SECS: u64 = JWT_EXP_LEEWAY_SECS + 60;
+
+/// Outcome of consuming a signed-message nonce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonceOutcome {
+    /// The nonce was fresh and is now bound to this consumption.
+    Consumed,
+    /// The nonce was already consumed (a replay).
+    Replayed,
+    /// The nonce's expiry is in the past; it can never be accepted.
+    Expired,
+}
+
 /// One revoked token inside a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedJti {
@@ -368,6 +391,120 @@ impl RevocationStore {
         }
     }
 
+    /// Atomically consume a signed-message nonce (#487).
+    ///
+    /// A nonce is scoped by `scope` (network + action + wallet identity) so
+    /// the same nonce string cannot be replayed across networks or actions.
+    /// The record is durable in Postgres (`signed_message_nonces`) and mirrored
+    /// in Redis for fast replay rejection across replicas.
+    ///
+    /// * `expires_at` is the signed message's expiry (unix seconds). A nonce
+    ///   whose expiry is already in the past is rejected with
+    ///   [`NonceOutcome::Expired`] and never recorded.
+    /// * A second consumption of the same `(scope, nonce)` before expiry
+    ///   returns [`NonceOutcome::Replayed`].
+    /// * After `expires_at` the record is irrelevant: the message fails its
+    ///   own expiry check, so purging the record cannot revive it.
+    ///
+    /// Fails closed with [`RevocationError::Store`] when neither Postgres nor
+    /// Redis can decide, rather than treating a replay as fresh.
+    pub async fn consume_signed_nonce(
+        &self,
+        scope: &str,
+        nonce: &str,
+        expires_at: u64,
+        now_unix: u64,
+    ) -> Result<NonceOutcome, RevocationError> {
+        if nonce.is_empty() {
+            return Err(RevocationError::Store(String::from(
+                "signed nonce must not be empty",
+            )));
+        }
+        if expires_at <= now_unix {
+            return Ok(NonceOutcome::Expired);
+        }
+
+        let record_expires_at = expires_at.saturating_add(SIGNED_NONCE_GRACE_SECS);
+        let key = signed_nonce_key(scope, nonce);
+        let ttl_secs = expires_at
+            .saturating_sub(now_unix)
+            .clamp(1, SIGNED_NONCE_TTL_CAP_SECS);
+
+        // Fast path: atomically claim the nonce in Redis across replicas.
+        if let Some(mut conn) = self.redis.connection_manager() {
+            let claimed: Result<Option<String>, _> = redis::cmd("SET")
+                .arg(&key)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(ttl_secs)
+                .query_async(&mut conn)
+                .await;
+            match claimed {
+                Ok(Some(_)) => {
+                    // Redis claimed it; persist durably so a cache flush cannot
+                    // revive the nonce. A DB failure here still fails closed.
+                    self.persist_signed_nonce(scope, nonce, record_expires_at)
+                        .await?;
+                    return Ok(NonceOutcome::Consumed);
+                }
+                Ok(None) => return Ok(NonceOutcome::Replayed),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "signed nonce Redis claim failed; falling back to Postgres"
+                    );
+                }
+            }
+        }
+
+        // Durable path: Postgres is the source of truth.
+        let inserted = self
+            .persist_signed_nonce(scope, nonce, record_expires_at)
+            .await?;
+        if inserted {
+            // Best-effort mirror into Redis so other replicas reject replays
+            // without hitting Postgres.
+            if let Some(mut conn) = self.redis.connection_manager() {
+                let _: Result<(), _> = redis::cmd("SET")
+                    .arg(&key)
+                    .arg("1")
+                    .arg("NX")
+                    .arg("EX")
+                    .arg(ttl_secs)
+                    .query_async(&mut conn)
+                    .await;
+            }
+            Ok(NonceOutcome::Consumed)
+        } else {
+            Ok(NonceOutcome::Replayed)
+        }
+    }
+
+    /// Insert a durable signed-message nonce record. Returns `true` when a new
+    /// row was written and `false` when the `(scope, nonce)` pair already
+    /// existed (a replay).
+    async fn persist_signed_nonce(
+        &self,
+        scope: &str,
+        nonce: &str,
+        record_expires_at: u64,
+    ) -> Result<bool, RevocationError> {
+        let db = self.db()?;
+        let inserted = sqlx::query(
+            "INSERT INTO signed_message_nonces (scope, nonce, expires_at) \
+             VALUES ($1, $2, to_timestamp($3)) \
+             ON CONFLICT (scope, nonce) DO NOTHING",
+        )
+        .bind(scope)
+        .bind(nonce)
+        .bind(record_expires_at as f64)
+        .execute(db)
+        .await?
+        .rows_affected();
+        Ok(inserted > 0)
+    }
+
     pub async fn purge_expired(&self, now_unix: u64) -> Result<u64, RevocationError> {
         let db = self.db()?;
         let deleted = sqlx::query("DELETE FROM revoked_tokens WHERE expires_at <= to_timestamp($1)")
@@ -375,7 +512,14 @@ impl RevocationStore {
             .execute(db)
             .await?
             .rows_affected();
-        Ok(deleted)
+        let purged_nonces = sqlx::query(
+            "DELETE FROM signed_message_nonces WHERE expires_at <= to_timestamp($1)",
+        )
+        .bind(now_unix as f64)
+        .execute(db)
+        .await?
+        .rows_affected();
+        Ok(deleted + purged_nonces)
     }
 
     async fn load(&self, user: &str, now_unix: u64) -> Result<RevocationSnapshot, RevocationError> {
@@ -429,6 +573,14 @@ fn snapshot_key(user: &str) -> String {
     format!("{SNAPSHOT_PREFIX}{}", sanitize_key_component(user))
 }
 
+fn signed_nonce_key(scope: &str, nonce: &str) -> String {
+    format!(
+        "{SIGNED_NONCE_PREFIX}{}:{}",
+        sanitize_key_component(scope),
+        sanitize_key_component(nonce)
+    )
+}
+
 /// Purge expired revocation records every `interval` until the task is
 /// aborted.
 pub async fn run_purge_loop(store: RevocationStore, interval: std::time::Duration) {
@@ -444,5 +596,79 @@ pub async fn run_purge_loop(store: RevocationStore, interval: std::time::Duratio
             Ok(n) => tracing::info!(purged = n, "purged expired token revocation records"),
             Err(error) => tracing::warn!(error = %error, "token revocation purge failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_nonce_key_is_scoped_and_sanitized() {
+        let a = signed_nonce_key("testnet:login:wallet-a", "nonce-1");
+        let b = signed_nonce_key("testnet:login:wallet-b", "nonce-1");
+        let c = signed_nonce_key("mainnet:login:wallet-a", "nonce-1");
+        assert_ne!(a, b, "wallet identity must separate nonce namespaces");
+        assert_ne!(a, c, "network must separate nonce namespaces");
+        assert!(a.starts_with(SIGNED_NONCE_PREFIX));
+        // Key components are sanitized so separators cannot be injected.
+        let injected = signed_nonce_key("scope:with:colons", "nonce");
+        assert!(!injected[SIGNED_NONCE_PREFIX.len()..].contains(':'));
+    }
+
+    #[test]
+    fn expired_nonce_is_rejected_without_storage() {
+        // No DB or Redis configured: an expired nonce must short-circuit
+        // before any store access, so it can never be recorded or accepted.
+        let store = RevocationStore::new(None, RedisCache::disabled());
+        let now = 1_700_000_000;
+        let outcome = futures::executor::block_on(store.consume_signed_nonce(
+            "testnet:login:wallet-a",
+            "nonce-1",
+            now,
+            now,
+        ))
+        .expect("expired nonce must not touch the store");
+        assert_eq!(outcome, NonceOutcome::Expired);
+    }
+
+    #[test]
+    fn empty_nonce_is_rejected() {
+        let store = RevocationStore::new(None, RedisCache::disabled());
+        let now = 1_700_000_000;
+        let err = futures::executor::block_on(store.consume_signed_nonce(
+            "testnet:login:wallet-a",
+            "",
+            now + 60,
+            now,
+        ))
+        .expect_err("empty nonce must be rejected");
+        assert!(matches!(err, RevocationError::Store(_)));
+    }
+
+    #[test]
+    fn consumed_nonce_cannot_be_reused_when_store_unavailable() {
+        // With no durable store the check must fail closed rather than
+        // treating a replay as fresh.
+        let store = RevocationStore::new(None, RedisCache::disabled());
+        let now = 1_700_000_000;
+        let err = futures::executor::block_on(store.consume_signed_nonce(
+            "testnet:login:wallet-a",
+            "nonce-1",
+            now + 60,
+            now,
+        ))
+        .expect_err("unavailable store must fail closed");
+        assert!(matches!(err, RevocationError::Store(_)));
+    }
+
+    #[test]
+    fn nonce_record_expiry_extends_past_message_expiry() {
+        // The durable record must outlive the message expiry by the grace
+        // window so purging can never revive an expired message.
+        let expires_at = 1_700_000_060u64;
+        let record_expires_at = expires_at.saturating_add(SIGNED_NONCE_GRACE_SECS);
+        assert!(record_expires_at > expires_at);
+        assert!(SIGNED_NONCE_GRACE_SECS >= JWT_EXP_LEEWAY_SECS);
     }
 }

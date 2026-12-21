@@ -11,6 +11,7 @@ use crate::constants::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Error returned when a validated type fails its invariant check.
 #[derive(Debug, PartialEq)]
@@ -1046,6 +1047,387 @@ pub fn validate_max_len(field: &str, value: &str, max_len: usize) -> Result<(), 
     Ok(())
 }
 
+// ── MetadataUrl ───────────────────────────────────────────────────────────────
+
+/// Maximum length (in characters) of a user-supplied metadata URL.
+pub const MAX_METADATA_URL_LEN: usize = 2048;
+/// Maximum number of HTTP redirects followed when retrieving a metadata URL.
+pub const MAX_METADATA_REDIRECTS: usize = 3;
+/// Maximum response body size (in bytes) accepted for a metadata URL.
+pub const MAX_METADATA_RESPONSE_BYTES: usize = 256 * 1024;
+/// Content types permitted for metadata URL responses.
+pub const ALLOWED_METADATA_CONTENT_TYPES: &[&str] = &[
+    "application/json",
+    "application/ld+json",
+    "text/plain",
+    "text/markdown",
+];
+
+/// A user-supplied metadata URL that has passed the safe-retrieval rules.
+///
+/// Validation happens at deserialization time and enforces:
+/// - only `https` URLs are accepted (no `http`, `file`, `ftp`, `data`, …);
+/// - the URL must have a host and must not embed credentials (`user:pass@`);
+/// - the host must not be a literal private, loopback, link-local, multicast,
+///   unspecified, or otherwise non-global IP address;
+/// - the host must not be a well-known internal name (`localhost`, `*.local`,
+///   `*.internal`, `*.localhost`, …);
+/// - the URL must not exceed [`MAX_METADATA_URL_LEN`] characters.
+///
+/// Hostnames are additionally resolved and checked against private address
+/// ranges by [`MetadataUrl::validate_resolved_addresses`] before any request
+/// is issued, and redirects are bounded by [`MAX_METADATA_REDIRECTS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetadataUrl(String);
+
+impl MetadataUrl {
+    /// Parse and validate a raw metadata URL string.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, ValidationError> {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            return Err(ValidationError("metadata URL must not be empty".to_string()));
+        }
+        if trimmed.chars().count() > MAX_METADATA_URL_LEN {
+            return Err(ValidationError(format!(
+                "metadata URL must be at most {MAX_METADATA_URL_LEN} characters"
+            )));
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ValidationError(
+                "metadata URL must not contain whitespace or control characters".to_string(),
+            ));
+        }
+
+        let (scheme, rest) = trimmed
+            .split_once("://")
+            .ok_or_else(|| ValidationError("metadata URL must be an absolute URL".to_string()))?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(ValidationError(format!(
+                "metadata URL scheme '{scheme}' is not allowed: only https is permitted"
+            )));
+        }
+
+        // Authority ends at the first '/', '?' or '#'.
+        let authority_end = rest
+            .find(|c| c == '/' || c == '?' || c == '#')
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.is_empty() {
+            return Err(ValidationError("metadata URL must include a host".to_string()));
+        }
+        if authority.contains('@') {
+            return Err(ValidationError(
+                "metadata URL must not contain user credentials".to_string(),
+            ));
+        }
+
+        // Strip an optional port; reject malformed ports.
+        let host = if let Some(stripped) = authority.strip_prefix('[') {
+            // IPv6 literal: [addr] or [addr]:port
+            let close = stripped
+                .find(']')
+                .ok_or_else(|| ValidationError("malformed IPv6 host in metadata URL".to_string()))?;
+            let addr = &stripped[..close];
+            let after = &stripped[close + 1..];
+            if !after.is_empty() {
+                let port = after.strip_prefix(':').ok_or_else(|| {
+                    ValidationError("malformed authority in metadata URL".to_string())
+                })?;
+                validate_port(port)?;
+            }
+            addr
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, port)) => {
+                    validate_port(port)?;
+                    h
+                }
+                None => authority,
+            }
+        };
+
+        if host.is_empty() {
+            return Err(ValidationError("metadata URL must include a host".to_string()));
+        }
+
+        // Literal IP addresses are checked directly.
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !is_public_ip(ip) {
+                return Err(ValidationError(format!(
+                    "metadata URL host '{host}' resolves to a non-public address"
+                )));
+            }
+        } else {
+            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if host_lower.is_empty() || !host_lower.contains('.') {
+                return Err(ValidationError(format!(
+                    "metadata URL host '{host}' must be a fully-qualified public domain"
+                )));
+            }
+            if is_internal_hostname(&host_lower) {
+                return Err(ValidationError(format!(
+                    "metadata URL host '{host}' is not a public host"
+                )));
+            }
+        }
+
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The host portion of the URL (without port or brackets).
+    pub fn host(&self) -> &str {
+        let rest = self.0.split_once("://").map(|(_, r)| r).unwrap_or(&self.0);
+        let authority_end = rest
+            .find(|c| c == '/' || c == '?' || c == '#')
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(stripped) = authority.strip_prefix('[') {
+            stripped.split(']').next().unwrap_or(stripped)
+        } else {
+            authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+        }
+    }
+
+    /// Verify that every address the host resolves to is public.
+    ///
+    /// Callers must resolve the host (e.g. via the system resolver) and pass
+    /// the resulting addresses here before issuing the request, to defeat
+    /// DNS rebinding and hostnames that point at private ranges.
+    pub fn validate_resolved_addresses(&self, addrs: &[IpAddr]) -> Result<(), ValidationError> {
+        if addrs.is_empty() {
+            return Err(ValidationError(
+                "metadata URL host did not resolve to any address".to_string(),
+            ));
+        }
+        for ip in addrs {
+            if !is_public_ip(*ip) {
+                return Err(ValidationError(format!(
+                    "metadata URL host '{}' resolves to non-public address {ip}",
+                    self.host()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a redirect target against the same rules as the original URL.
+    pub fn validate_redirect(&self, target: &str) -> Result<MetadataUrl, ValidationError> {
+        MetadataUrl::new(target)
+    }
+
+    /// Whether a response content type is permitted for metadata retrieval.
+    pub fn is_allowed_content_type(content_type: &str) -> bool {
+        let essence = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        ALLOWED_METADATA_CONTENT_TYPES.contains(&essence.as_str())
+    }
+
+    /// Validate a response content type, rejecting anything outside
+    /// [`ALLOWED_METADATA_CONTENT_TYPES`].
+    pub fn validate_content_type(content_type: &str) -> Result<(), ValidationError> {
+        if Self::is_allowed_content_type(content_type) {
+            Ok(())
+        } else {
+            Err(ValidationError(format!(
+                "metadata response content type '{content_type}' is not allowed"
+            )))
+        }
+    }
+
+    /// Validate a response body size against [`MAX_METADATA_RESPONSE_BYTES`].
+    pub fn validate_response_size(len: usize) -> Result<(), ValidationError> {
+        if len > MAX_METADATA_RESPONSE_BYTES {
+            Err(ValidationError(format!(
+                "metadata response exceeds {MAX_METADATA_RESPONSE_BYTES} bytes"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Validate a redirect hop count against [`MAX_METADATA_REDIRECTS`].
+    pub fn validate_redirect_count(count: usize) -> Result<(), ValidationError> {
+        if count > MAX_METADATA_REDIRECTS {
+            Err(ValidationError(format!(
+                "metadata retrieval exceeded {MAX_METADATA_REDIRECTS} redirects"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn validate_port(port: &str) -> Result<(), ValidationError> {
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ValidationError("malformed port in metadata URL".to_string()));
+    }
+    let parsed: u32 = port
+        .parse()
+        .map_err(|_| ValidationError("malformed port in metadata URL".to_string()))?;
+    if parsed == 0 || parsed > 65535 {
+        return Err(ValidationError("port out of range in metadata URL".to_string()));
+    }
+    Ok(())
+}
+
+/// Whether `host` (lowercase, no trailing dot) is a well-known internal name.
+fn is_internal_hostname(host: &str) -> bool {
+    const BLOCKED_SUFFIXES: &[&str] = &[
+        ".local",
+        ".localhost",
+        ".internal",
+        ".intranet",
+        ".lan",
+        ".home",
+        ".corp",
+        ".localdomain",
+    ];
+    if host == "localhost" {
+        return true;
+    }
+    BLOCKED_SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
+}
+
+/// Whether `ip` is a globally routable unicast address (i.e. not private,
+/// loopback, link-local, multicast, unspecified, broadcast, or reserved).
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 0.0.0.0/8 "this network"
+    if o[0] == 0 {
+        return false;
+    }
+    // 10.0.0.0/8 private
+    if o[0] == 10 {
+        return false;
+    }
+    // 100.64.0.0/10 carrier-grade NAT
+    if o[0] == 100 && (o[1] & 0xC0) == 64 {
+        return false;
+    }
+    // 127.0.0.0/8 loopback
+    if o[0] == 127 {
+        return false;
+    }
+    // 169.254.0.0/16 link-local (incl. cloud metadata 169.254.169.254)
+    if o[0] == 169 && o[1] == 254 {
+        return false;
+    }
+    // 172.16.0.0/12 private
+    if o[0] == 172 && (16..=31).contains(&o[1]) {
+        return false;
+    }
+    // 192.0.0.0/24 IETF protocol assignments
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return false;
+    }
+    // 192.0.2.0/24 documentation
+    if o[0] == 192 && o[1] == 0 && o[2] == 2 {
+        return false;
+    }
+    // 192.168.0.0/16 private
+    if o[0] == 192 && o[1] == 168 {
+        return false;
+    }
+    // 198.18.0.0/15 benchmarking
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    // 198.51.100.0/24 documentation
+    if o[0] == 198 && o[1] == 51 && o[2] == 100 {
+        return false;
+    }
+    // 203.0.113.0/24 documentation
+    if o[0] == 203 && o[1] == 0 && o[2] == 113 {
+        return false;
+    }
+    // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved (incl. broadcast)
+    if o[0] >= 224 {
+        return false;
+    }
+    true
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    // Unspecified (::) and loopback (::1)
+    if ip.is_unspecified() || ip.is_loopback() {
+        return false;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses:
+    // check the embedded IPv4 address.
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        let v4 = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xFF) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xFF) as u8,
+        );
+        return is_public_ipv4(v4);
+    }
+    // Unique local addresses fc00::/7
+    if (seg[0] & 0xFE00) == 0xFC00 {
+        return false;
+    }
+    // Link-local fe80::/10
+    if (seg[0] & 0xFFC0) == 0xFE80 {
+        return false;
+    }
+    // Site-local fec0::/10 (deprecated)
+    if (seg[0] & 0xFFC0) == 0xFEC0 {
+        return false;
+    }
+    // Multicast ff00::/8
+    if (seg[0] & 0xFF00) == 0xFF00 {
+        return false;
+    }
+    // Documentation 2001:db8::/32
+    if seg[0] == 0x2001 && seg[1] == 0x0DB8 {
+        return false;
+    }
+    // Discard-only 100::/64
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return false;
+    }
+    true
+}
+
+impl fmt::Display for MetadataUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<MetadataUrl> for String {
+    fn from(v: MetadataUrl) -> Self {
+        v.0
+    }
+}
+
+impl<'de> Deserialize<'de> for MetadataUrl {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        MetadataUrl::new(s).map_err(serde::de::Error::custom)
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1447,5 +1829,163 @@ mod tests {
         assert!(registry.supports_feature("emergency_cancel"));
         assert!(!registry.supports_feature("unknown"));
         assert!(CapabilityLimit::new("x", -1).is_err());
+    }
+
+    #[test]
+    fn metadata_url_accepts_public_https_url() {
+        let url = MetadataUrl::new("https://example.com/metadata.json").unwrap();
+        assert_eq!(url.as_str(), "https://example.com/metadata.json");
+        assert_eq!(url.host(), "example.com");
+        let url = MetadataUrl::new("  https://example.com:8443/a/b?c=d  ").unwrap();
+        assert_eq!(url.host(), "example.com");
+        let parsed: MetadataUrl = serde_json::from_str("\"https://example.com/m.json\"").unwrap();
+        assert_eq!(parsed.host(), "example.com");
+    }
+
+    #[test]
+    fn metadata_url_rejects_non_https_schemes() {
+        for raw in [
+            "http://example.com/m.json",
+            "file:///etc/passwd",
+            "ftp://example.com/m.json",
+            "data:text/plain,hello",
+            "gopher://example.com/",
+            "example.com/m.json",
+            "",
+            "   ",
+        ] {
+            assert!(MetadataUrl::new(raw).is_err(), "should reject {raw:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_url_rejects_credentials_and_malformed_authority() {
+        assert!(MetadataUrl::new("https://user:pass@example.com/m.json").is_err());
+        assert!(MetadataUrl::new("https://example.com:0/m.json").is_err());
+        assert!(MetadataUrl::new("https://example.com:99999/m.json").is_err());
+        assert!(MetadataUrl::new("https://example.com:abc/m.json").is_err());
+        assert!(MetadataUrl::new("https:///m.json").is_err());
+        assert!(MetadataUrl::new("https://example.com/m.json with space").is_err());
+    }
+
+    #[test]
+    fn metadata_url_rejects_private_ipv4_literals() {
+        for raw in [
+            "https://127.0.0.1/m.json",
+            "https://10.0.0.1/m.json",
+            "https://172.16.0.1/m.json",
+            "https://172.31.255.255/m.json",
+            "https://192.168.1.1/m.json",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/m.json",
+            "https://0.0.0.0/m.json",
+            "https://224.0.0.1/m.json",
+            "https://255.255.255.255/m.json",
+        ] {
+            assert!(MetadataUrl::new(raw).is_err(), "should reject {raw:?}");
+        }
+        // Public literals are allowed.
+        assert!(MetadataUrl::new("https://93.184.216.34/m.json").is_ok());
+    }
+
+    #[test]
+    fn metadata_url_rejects_private_ipv6_literals() {
+        for raw in [
+            "https://[::1]/m.json",
+            "https://[::]/m.json",
+            "https://[fc00::1]/m.json",
+            "https://[fd12:3456::1]/m.json",
+            "https://[fe80::1]/m.json",
+            "https://[ff02::1]/m.json",
+            "https://[::ffff:127.0.0.1]/m.json",
+            "https://[::ffff:169.254.169.254]/m.json",
+        ] {
+            assert!(MetadataUrl::new(raw).is_err(), "should reject {raw:?}");
+        }
+        assert!(MetadataUrl::new("https://[2606:4700:4700::1111]/m.json").is_ok());
+    }
+
+    #[test]
+    fn metadata_url_rejects_internal_hostnames() {
+        for raw in [
+            "https://localhost/m.json",
+            "https://LOCALHOST/m.json",
+            "https://service.local/m.json",
+            "https://api.internal/m.json",
+            "https://app.localhost/m.json",
+            "https://intranet/m.json",
+        ] {
+            assert!(MetadataUrl::new(raw).is_err(), "should reject {raw:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_url_rejects_dns_resolving_to_private_addresses() {
+        let url = MetadataUrl::new("https://metadata.example.com/m.json").unwrap();
+        let private: &[IpAddr] = &[
+            "127.0.0.1".parse().unwrap(),
+            "10.1.2.3".parse().unwrap(),
+            "192.168.0.10".parse().unwrap(),
+            "169.254.169.254".parse().unwrap(),
+            "::1".parse().unwrap(),
+            "fd00::1".parse().unwrap(),
+        ];
+        for ip in private {
+            assert!(
+                url.validate_resolved_addresses(&[*ip]).is_err(),
+                "should reject resolved address {ip}"
+            );
+        }
+        // A single private address among public ones must still be rejected.
+        let mixed: Vec<IpAddr> = vec![
+            "93.184.216.34".parse().unwrap(),
+            "10.0.0.5".parse().unwrap(),
+        ];
+        assert!(url.validate_resolved_addresses(&mixed).is_err());
+        // Empty resolution is rejected.
+        assert!(url.validate_resolved_addresses(&[]).is_err());
+        // All-public resolution is accepted.
+        let public: Vec<IpAddr> = vec![
+            "93.184.216.34".parse().unwrap(),
+            "2606:4700:4700::1111".parse().unwrap(),
+        ];
+        assert!(url.validate_resolved_addresses(&public).is_ok());
+    }
+
+    #[test]
+    fn metadata_url_redirects_are_revalidated() {
+        let url = MetadataUrl::new("https://example.com/m.json").unwrap();
+        assert!(url.validate_redirect("https://example.com/other.json").is_ok());
+        assert!(url.validate_redirect("http://example.com/other.json").is_err());
+        assert!(url.validate_redirect("https://127.0.0.1/other.json").is_err());
+        assert!(url.validate_redirect("https://169.254.169.254/latest/meta-data/").is_err());
+        assert!(MetadataUrl::validate_redirect_count(MAX_METADATA_REDIRECTS).is_ok());
+        assert!(MetadataUrl::validate_redirect_count(MAX_METADATA_REDIRECTS + 1).is_err());
+    }
+
+    #[test]
+    fn metadata_url_content_type_and_size_limits() {
+        assert!(MetadataUrl::validate_content_type("application/json").is_ok());
+        assert!(MetadataUrl::validate_content_type("application/json; charset=utf-8").is_ok());
+        assert!(MetadataUrl::validate_content_type("TEXT/PLAIN").is_ok());
+        assert!(MetadataUrl::validate_content_type("text/html").is_err());
+        assert!(MetadataUrl::validate_content_type("application/octet-stream").is_err());
+        assert!(MetadataUrl::validate_content_type("").is_err());
+
+        assert!(MetadataUrl::validate_response_size(MAX_METADATA_RESPONSE_BYTES).is_ok());
+        assert!(MetadataUrl::validate_response_size(MAX_METADATA_RESPONSE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn metadata_url_rejects_oversized_url() {
+        let long = format!("https://example.com/{}", "a".repeat(MAX_METADATA_URL_LEN));
+        assert!(MetadataUrl::new(long).is_err());
+    }
+
+    #[test]
+    fn metadata_url_deserialize_rejects_private_host() {
+        let bad: Result<MetadataUrl, _> =
+            serde_json::from_str("\"https://169.254.169.254/latest/meta-data/\"");
+        assert!(bad.is_err());
     }
 }

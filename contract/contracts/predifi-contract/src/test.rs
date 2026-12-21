@@ -14020,3 +14020,198 @@ fn test_ub_val_conversions_roundtrip() {
         assert_eq!(back, v);
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Issue #488: threat-model coverage for threshold administration and recovery
+//
+// These tests pin the invariants that the threat model relies on:
+//   * privileged actions (upgrade, pause, parameter changes) require the
+//     admin role and are rejected for any other signer;
+//   * emergency actions (pause, cancel) are gated on the admin/operator role
+//     and cannot be triggered by an arbitrary signer;
+//   * a compromised operator cannot escalate to admin-only actions;
+//   * recovery paths (unpause, migrate, fee timelock) remain reachable only
+//     through the authorised role and cannot be short-circuited.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// A signer holding only the operator role must not be able to perform
+/// admin-only privileged actions (upgrade, migrate, pause, parameter changes).
+#[test]
+fn test_threshold_operator_cannot_perform_admin_actions() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (ac_client, client, _, _, _, _, operator, _) = setup(&env);
+    let wasm_hash = BytesN::from_array(&env, &[0u8; 32]);
+
+    // Upgrade is admin-only.
+    assert_eq!(
+        client.try_upgrade_contract(&operator, &wasm_hash),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    // Migration is admin-only.
+    assert_eq!(
+        client.try_migrate_state(&operator),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    // Pause/unpause are admin-only.
+    assert_eq!(
+        client.try_pause(&operator),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_unpause(&operator),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    // Parameter changes are admin-only.
+    assert_eq!(
+        client.try_set_fee_bps(&operator, &100u32),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_treasury(&operator, &Address::generate(&env)),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_referral_cut_bps(&operator, &100u32),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+
+    // The operator role itself is untouched by the rejected attempts.
+    assert!(ac_client.has_role(&operator, &ROLE_OPERATOR));
+}
+
+/// An arbitrary signer with no role must not be able to trigger emergency
+/// actions (pause, cancel_pool) or privileged parameter changes.
+#[test]
+fn test_threshold_unauthorized_emergency_actions_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, client, token_address, _, _, _, _, creator) = setup(&env);
+    let outsider = Address::generate(&env);
+
+    let pool_id = client.create_pool(
+        &creator,
+        &100000u64,
+        &token_address,
+        &2u32,
+        &symbol_short!("Tech"),
+        &PoolConfig {
+            start_time: 0,
+            description: String::from_str(&env, "Threshold Pool"),
+            metadata_url: String::from_str(&env, "ipfs://threshold"),
+            min_stake: 1i128,
+            max_stake: 0i128,
+            max_total_stake: 0i128,
+            min_total_stake: 1i128,
+            initial_liquidity: 0i128,
+            required_resolutions: 1u32,
+            private: false,
+            whitelist_key: None,
+            outcome_descriptions: soroban_sdk::vec![
+                &env,
+                String::from_str(&env, "Outcome 0"),
+                String::from_str(&env, "Outcome 1"),
+            ],
+        },
+    );
+
+    // Emergency pause by an outsider is rejected.
+    assert_eq!(
+        client.try_pause(&outsider),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    // Emergency cancel by an outsider is rejected.
+    assert_eq!(
+        client.try_cancel_pool(&outsider, &pool_id, &String::from_str(&env, "emergency")),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    // The pool remains active after the rejected emergency actions.
+    assert_eq!(client.get_pool(&pool_id).state, MarketState::Active);
+}
+
+/// A revoked admin must lose access to privileged actions immediately,
+/// modelling key-compromise recovery via role revocation.
+#[test]
+fn test_threshold_revoked_admin_loses_privileged_access() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (ac_client, client, _, _, _, _, _, _) = setup(&env);
+    let compromised = Address::generate(&env);
+    ac_client.grant_role(&compromised, &ROLE_ADMIN);
+
+    // While the role is held, the privileged action is accepted.
+    client.set_fee_bps(&compromised, &100u32);
+
+    // Revoke the compromised key's admin role.
+    ac_client.revoke_role(&compromised, &ROLE_ADMIN);
+    assert!(!ac_client.has_role(&compromised, &ROLE_ADMIN));
+
+    // After revocation, every privileged action is rejected.
+    let wasm_hash = BytesN::from_array(&env, &[0u8; 32]);
+    assert_eq!(
+        client.try_upgrade_contract(&compromised, &wasm_hash),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_pause(&compromised),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_fee_bps(&compromised, &200u32),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+}
+
+/// Fee changes are timelocked: a queued change must not take effect before
+/// the timelock elapses, and applying it early is rejected. This is the
+/// recovery control that gives operators time to react to a compromised admin.
+#[test]
+fn test_threshold_fee_change_timelock_cannot_be_short_circuited() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (ac_client, client, _, _, _, _, _, _) = setup(&env);
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &ROLE_ADMIN);
+
+    client.set_fee_bps(&admin, &750u32);
+    let cfg = client.get_fee_config();
+    assert_eq!(cfg.fee_bps, 0);
+    assert_eq!(cfg.pending_fee_bps, Some(750));
+
+    // Applying before the timelock elapses must fail and leave the base fee
+    // unchanged.
+    assert!(client.try_apply_fee_bps(&admin).is_err());
+    assert_eq!(client.get_fee_config().fee_bps, 0);
+
+    // After the timelock, the queued change applies cleanly.
+    env.ledger()
+        .with_mut(|l| l.timestamp = FEE_CHANGE_TIMELOCK_SECONDS + 1);
+    client.apply_fee_bps(&admin);
+    assert_eq!(client.get_fee_config().fee_bps, 750);
+}
+
+/// Pausing is reversible only by an admin: an operator cannot unpause a
+/// contract that an admin paused, preventing unilateral recovery by a
+/// lower-privileged signer.
+#[test]
+fn test_threshold_operator_cannot_unpause_admin_pause() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (ac_client, client, _, _, _, _, operator, _) = setup(&env);
+    let admin = Address::generate(&env);
+    ac_client.grant_role(&admin, &ROLE_ADMIN);
+
+    client.pause(&admin);
+    assert_eq!(
+        client.try_unpause(&operator),
+        Err(Ok(PredifiError::Unauthorized))
+    );
+
+    // The admin can still recover the contract.
+    client.unpause(&admin);
+}

@@ -158,6 +158,13 @@ pub enum AppError {
     /// The deployed contract artifact does not match the published capability
     /// registry version or code hash (#416).
     CapabilityRegistryMismatch(String),
+    /// A user-supplied metadata URL was rejected by the safe retrieval rules
+    /// (#489): private/loopback/link-local address, disallowed scheme, too many
+    /// redirects, unsupported content type, or oversized response.
+    ///
+    /// The payload is a stable, client-safe reason code (never the resolved IP,
+    /// the redirect target, or any other internal detail).
+    UnsafeMetadataUrl(&'static str),
     ServiceUnavailable(String),
     Internal(String),
 }
@@ -208,6 +215,9 @@ impl fmt::Display for AppError {
             }
             AppError::CapabilityRegistryMismatch(msg) => {
                 write!(f, "capability registry mismatch: {}", msg)
+            }
+            AppError::UnsafeMetadataUrl(reason) => {
+                write!(f, "unsafe metadata url: {}", reason)
             }
             AppError::Internal(msg) => write!(f, "internal error: {}", msg),
         }
@@ -261,6 +271,7 @@ impl AppError {
             AppError::CapabilityRegistryMismatch(_) => {
                 (S::CONFLICT, c::CAPABILITY_REGISTRY_MISMATCH)
             }
+            AppError::UnsafeMetadataUrl(_) => (S::BAD_REQUEST, c::INVALID_INPUT),
             AppError::ServiceUnavailable(_) => (S::SERVICE_UNAVAILABLE, c::SERVICE_UNAVAILABLE),
             AppError::Internal(_) => (S::INTERNAL_SERVER_ERROR, c::INTERNAL_ERROR),
         }
@@ -386,6 +397,12 @@ impl axum::response::IntoResponse for AppError {
                 });
                 error_response_with_details(status, code, details)
             }
+            AppError::UnsafeMetadataUrl(reason) => {
+                let details = serde_json::json!({
+                    "reason": reason,
+                });
+                error_response_with_details(status, code, details)
+            }
             AppError::RequestDeadlineExceeded { dependency } => {
                 let details = serde_json::json!({
                     "reason": "request_deadline_exceeded",
@@ -504,5 +521,39 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn unsafe_metadata_url_maps_to_client_error_with_stable_reason() {
+        for reason in [
+            "private_address",
+            "disallowed_scheme",
+            "too_many_redirects",
+            "unsupported_content_type",
+            "response_too_large",
+        ] {
+            let err = AppError::UnsafeMetadataUrl(reason);
+            let (status, code) = err.status_and_code();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(code, crate::response::error_codes::INVALID_INPUT);
+            assert!(
+                !crate::response::is_retryable(code),
+                "unsafe metadata URL rejections must not be advertised as retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_metadata_url_response_does_not_leak_internal_details() {
+        use axum::response::IntoResponse;
+        let resp = AppError::UnsafeMetadataUrl("private_address").into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body must be readable");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("private_address"));
+        assert!(!text.contains("127.0.0.1"));
+        assert!(!text.contains("169.254"));
     }
 }

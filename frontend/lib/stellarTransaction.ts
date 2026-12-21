@@ -27,6 +27,180 @@ import {
 } from "@/lib/walletErrors";
 import { verifyNetworkReadiness } from "@/lib/networkReadiness";
 
+// ── Signed-message domain separation ───────────────────────────────────────────
+
+/**
+ * Canonical prefix for every signed message produced by this app. Including a
+ * fixed, versioned prefix prevents a signature collected for one purpose (or
+ * one app) from being replayed against another.
+ */
+export const SIGNED_MESSAGE_DOMAIN = "stellar-pool:auth:v1";
+
+/** Default lifetime of a signed message, in milliseconds. */
+export const DEFAULT_SIGNED_MESSAGE_TTL_MS = 5 * 60 * 1000;
+
+/** The action a signed message authorizes. */
+export type SignedAction =
+  | "login"
+  | "deposit"
+  | "withdraw"
+  | "claim"
+  | "vote"
+  | "link_wallet";
+
+export interface SignedMessageBinding {
+  /** Active Stellar network passphrase (e.g. `Test SDF Network ; September 2015`). */
+  networkPassphrase: string;
+  /** The action this signature authorizes. */
+  action: SignedAction;
+  /** Wallet (Stellar `G...` address) that must have produced the signature. */
+  walletAddress: string;
+  /** Single-use nonce; must be consumed exactly once by the verifier. */
+  nonce: string;
+  /** Epoch ms after which the signature is no longer valid. */
+  expiresAt: number;
+  /** Epoch ms when the message was issued. */
+  issuedAt: number;
+}
+
+export interface BuildSignedMessageOptions {
+  networkPassphrase: string;
+  action: SignedAction;
+  walletAddress: string;
+  /** Override the nonce (tests). Defaults to a cryptographically random value. */
+  nonce?: string;
+  /** Override the issue time (tests). Defaults to `Date.now()`. */
+  issuedAt?: number;
+  /** Lifetime in ms. Defaults to {@link DEFAULT_SIGNED_MESSAGE_TTL_MS}. */
+  ttlMs?: number;
+}
+
+/**
+ * Generate a fresh, unpredictable nonce. Uses the Web Crypto API when
+ * available and falls back to a random string otherwise.
+ */
+export function createSignedMessageNonce(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+/**
+ * Build the canonical, human-readable message that a wallet signs.
+ *
+ * The message binds the signature to the domain, network, action, wallet
+ * identity, nonce and expiry so a signature cannot be replayed on another
+ * network, for another action, by another wallet, or after it expires.
+ */
+export function buildSignedMessage(options: BuildSignedMessageOptions): {
+  message: string;
+  binding: SignedMessageBinding;
+} {
+  const walletAddress = normalizeStellarAddress(options.walletAddress);
+  if (!walletAddress) {
+    throw new Error("A wallet address is required to build a signed message");
+  }
+  if (!options.networkPassphrase) {
+    throw new Error("A network passphrase is required to build a signed message");
+  }
+  const issuedAt = options.issuedAt ?? Date.now();
+  const ttlMs = options.ttlMs ?? DEFAULT_SIGNED_MESSAGE_TTL_MS;
+  const binding: SignedMessageBinding = {
+    networkPassphrase: options.networkPassphrase,
+    action: options.action,
+    walletAddress,
+    nonce: options.nonce ?? createSignedMessageNonce(),
+    issuedAt,
+    expiresAt: issuedAt + ttlMs,
+  };
+  const message = [
+    SIGNED_MESSAGE_DOMAIN,
+    `network: ${binding.networkPassphrase}`,
+    `action: ${binding.action}`,
+    `wallet: ${binding.walletAddress}`,
+    `nonce: ${binding.nonce}`,
+    `issuedAt: ${binding.issuedAt}`,
+    `expiresAt: ${binding.expiresAt}`,
+  ].join("\n");
+  return { message, binding };
+}
+
+export type SignedMessageVerification =
+  | { ok: true; binding: SignedMessageBinding }
+  | { ok: false; reason: string };
+
+export interface VerifySignedMessageOptions {
+  /** The binding that was issued alongside the message. */
+  binding: SignedMessageBinding;
+  /** The network the verifier is currently operating on. */
+  networkPassphrase: string;
+  /** The action the verifier expects. */
+  action: SignedAction;
+  /** The wallet the verifier expects to have signed. */
+  walletAddress: string;
+  /** Current time (tests). Defaults to `Date.now()`. */
+  now?: number;
+}
+
+/**
+ * Verify that a signed-message binding matches the verifier's expectations
+ * and has not expired. Callers must additionally consume the nonce exactly
+ * once (see {@link NonceStore}) before accepting the signature.
+ */
+export function verifySignedMessageBinding(
+  options: VerifySignedMessageOptions
+): SignedMessageVerification {
+  const { binding } = options;
+  const now = options.now ?? Date.now();
+
+  if (binding.networkPassphrase !== options.networkPassphrase) {
+    return { ok: false, reason: "Network mismatch" };
+  }
+  if (binding.action !== options.action) {
+    return { ok: false, reason: "Action mismatch" };
+  }
+  const expectedWallet = normalizeStellarAddress(options.walletAddress);
+  if (!expectedWallet || binding.walletAddress !== expectedWallet) {
+    return { ok: false, reason: "Wallet mismatch" };
+  }
+  if (!binding.nonce) {
+    return { ok: false, reason: "Missing nonce" };
+  }
+  if (!Number.isFinite(binding.expiresAt) || binding.expiresAt <= now) {
+    return { ok: false, reason: "Signature expired" };
+  }
+  return { ok: true, binding };
+}
+
+/**
+ * In-memory single-use nonce store. A nonce may be consumed once; any replay
+ * is rejected. Expired entries are pruned opportunistically.
+ */
+export class NonceStore {
+  private readonly consumed = new Map<string, number>();
+
+  constructor(private readonly now: () => number = () => Date.now()) {}
+
+  /** Returns true when the nonce was fresh and is now consumed. */
+  consume(nonce: string, expiresAt: number): boolean {
+    const current = this.now();
+    for (const [key, exp] of this.consumed) {
+      if (exp <= current) this.consumed.delete(key);
+    }
+    if (this.consumed.has(nonce)) return false;
+    this.consumed.set(nonce, expiresAt);
+    return true;
+  }
+
+  has(nonce: string): boolean {
+    return this.consumed.has(nonce);
+  }
+}
+
 // ── Stages & errors ────────────────────────────────────────────────────────────
 
 /**
@@ -220,6 +394,12 @@ export interface RunTransactionOptions<TParams> {
   /** Source account whose sequence may go stale. */
   address?: string | null;
   /**
+   * Network passphrase the transaction must be signed for. When provided, the
+   * run refuses to submit if the active network does not match, preventing a
+   * transaction signed for one network from being replayed on another.
+   */
+  networkPassphrase?: string;
+  /**
    * The address of the wallet that is currently active for signing.
    *
    * When provided, the run refuses to build or sign a transaction whose source
@@ -272,7 +452,8 @@ export type RunStatus =
   | "confirmed"
   | "ambiguous"
   | "failed"
-  | "source_mismatch";
+  | "source_mismatch"
+  | "network_mismatch";
 
 export interface TransactionRunResult<TParams> {
   status: RunStatus;
@@ -309,6 +490,7 @@ export async function runTransactionWithSequenceRecovery<TParams>(
     submit,
     address = null,
     activeSigningAddress = null,
+    networkPassphrase,
     refreshAccountState,
     maxAutoRetries = 1,
   } = options;
@@ -347,6 +529,18 @@ export async function runTransactionWithSequenceRecovery<TParams>(
     return buildResult("source_mismatch", undefined, {
       requiresUserConfirmation: false,
     });
+  }
+
+  // Refuse to submit when the caller's expected network does not match the
+  // active network, so a transaction signed for one network cannot be replayed
+  // on another.
+  if (networkPassphrase !== undefined) {
+    const activeNetwork = process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE;
+    if (activeNetwork && activeNetwork !== networkPassphrase) {
+      return buildResult("network_mismatch", undefined, {
+        requiresUserConfirmation: false,
+      });
+    }
   }
 
   // Initial attempt + up to `maxAutoRetries` definite retries + one confirmed

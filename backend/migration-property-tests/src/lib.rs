@@ -690,3 +690,555 @@ pub async fn tables(pool: &PgPool) -> BTreeSet<String> {
         .map(|row| row.get("tablename"))
         .collect()
 }
+
+// ── Representative data volumes and operational budgets ─────────────────────
+
+/// A named, reproducible data volume used to exercise migrations against
+/// realistic table sizes.
+///
+/// The generator is a pure function of the shape and the seed, so the same
+/// volume always produces the same rows and the same fingerprint on every
+/// machine. Volumes are intentionally small enough to run in CI while still
+/// crossing the thresholds where index builds, backfills, and constraint
+/// validation change behaviour (thousands of rows rather than a handful).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeShape {
+    pub name: &'static str,
+    pub pools: usize,
+    pub predictions_per_pool: usize,
+    pub referrals_per_pool: usize,
+    pub seed: u64,
+}
+
+impl VolumeShape {
+    /// Small volume for fast smoke runs.
+    pub const SMALL: VolumeShape = VolumeShape {
+        name: "small",
+        pools: 8,
+        predictions_per_pool: 4,
+        referrals_per_pool: 2,
+        seed: 0x5eed_0001,
+    };
+
+    /// Representative production-like volume: enough rows that a full table
+    /// rewrite or a non-concurrent index build is visible in the budget
+    /// proxies, but still bounded for CI.
+    pub const REPRESENTATIVE: VolumeShape = VolumeShape {
+        name: "representative",
+        pools: 64,
+        predictions_per_pool: 32,
+        referrals_per_pool: 8,
+        seed: 0x5eed_0002,
+    };
+
+    /// Larger volume used to prove the generators and budget checks scale
+    /// without changing their determinism.
+    pub const LARGE: VolumeShape = VolumeShape {
+        name: "large",
+        pools: 128,
+        predictions_per_pool: 64,
+        referrals_per_pool: 16,
+        seed: 0x5eed_0003,
+    };
+
+    pub fn total_predictions(&self) -> usize {
+        self.pools * self.predictions_per_pool
+    }
+
+    pub fn total_referrals(&self) -> usize {
+        self.pools * self.referrals_per_pool
+    }
+
+    /// Deterministic dataset for this volume.
+    pub fn dataset(&self) -> Dataset {
+        generate_dataset(self)
+    }
+}
+
+/// Deterministic xorshift64* generator so the dataset does not depend on the
+/// `rand` crate version or platform.
+struct DeterministicRng {
+    state: u64,
+}
+
+impl DeterministicRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn next_range(&mut self, upper: u64) -> u64 {
+        if upper == 0 {
+            0
+        } else {
+            self.next_u64() % upper
+        }
+    }
+}
+
+const CATEGORIES: [&str; 4] = ["sports", "politics", "crypto", "culture"];
+const STATES: [&str; 3] = ["active", "resolved", "cancelled"];
+const TOKENS: [&str; 2] = ["XLM", "USDC"];
+
+fn hex_address(prefix: &str, value: u64) -> String {
+    format!("{prefix}{value:016x}")
+}
+
+/// Builds a deterministic dataset for a volume shape.
+///
+/// Every row is derived from the seed and its index, so regenerating the same
+/// shape yields byte-identical rows and the same [`Dataset::fingerprint`].
+pub fn generate_dataset(shape: &VolumeShape) -> Dataset {
+    let mut rng = DeterministicRng::new(shape.seed);
+    let mut dataset = Dataset::default();
+
+    let base_time: i64 = 1_700_000_000;
+
+    for pool_index in 0..shape.pools {
+        let pool_id = pool_index as i64 + 1;
+        let category = CATEGORIES[pool_index % CATEGORIES.len()];
+        let state = STATES[pool_index % STATES.len()];
+        let token = TOKENS[pool_index % TOKENS.len()];
+        let end_time = base_time + 86_400 * (pool_index as i64 + 1);
+        let created_at = base_time + 3_600 * pool_index as i64;
+        let result = if state == "resolved" {
+            Some(if pool_index % 2 == 0 { "yes" } else { "no" }.to_string())
+        } else {
+            None
+        };
+
+        let mut total_stake: i128 = 0;
+        for prediction_index in 0..shape.predictions_per_pool {
+            let id = (pool_index * shape.predictions_per_pool + prediction_index) as i64 + 1;
+            let user_address = hex_address("G", rng.next_range(1_000_000));
+            let outcome = (rng.next_range(2)) as i32;
+            let amount_units = 1 + rng.next_range(10_000) as i128;
+            total_stake += amount_units;
+            dataset.predictions.push(PredictionRow {
+                id,
+                pool_id,
+                user_address,
+                outcome,
+                amount: format_amount(amount_units),
+                created_at: created_at + prediction_index as i64,
+            });
+        }
+
+        for referral_index in 0..shape.referrals_per_pool {
+            let id = (pool_index * shape.referrals_per_pool + referral_index) as i64 + 1;
+            let referrer = hex_address("R", rng.next_range(1_000_000));
+            let user_address = hex_address("G", rng.next_range(1_000_000));
+            let amount_units = 1 + rng.next_range(1_000) as i128;
+            dataset.referrals.push(ReferralRow {
+                id,
+                referrer,
+                user_address,
+                pool_id,
+                amount: format_amount(amount_units),
+                created_at: created_at + referral_index as i64,
+            });
+        }
+
+        dataset.pools.push(PoolRow {
+            pool_id,
+            name: format!("pool-{pool_id}"),
+            category: category.to_string(),
+            total_stake: format_amount(total_stake),
+            end_time,
+            state: state.to_string(),
+            creator: hex_address("C", pool_index as u64),
+            token: token.to_string(),
+            result,
+            created_at,
+        });
+    }
+
+    dataset
+}
+
+/// Formats a fixed-point amount with seven decimal places, matching the
+/// `numeric(32, 7)` columns used by the migrations.
+fn format_amount(units: i128) -> String {
+    let whole = units / 10_000_000;
+    let fraction = units % 10_000_000;
+    format!("{whole}.{fraction:07}")
+}
+
+/// Operational budgets a migration must stay within on representative data.
+///
+/// The values are deliberately conservative proxies rather than absolute
+/// guarantees: they catch regressions such as a migration that rewrites a
+/// large table, holds an exclusive lock for a long time, or leaves the schema
+/// in a state that would stall a replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationalBudget {
+    /// Maximum wall-clock time a single migration may take, in milliseconds.
+    pub max_migration_millis: u128,
+    /// Maximum number of exclusive locks a migration may hold at once.
+    pub max_exclusive_locks: i64,
+    /// Maximum ratio of total relation size to live row data (bloat proxy).
+    pub max_bloat_ratio: f64,
+    /// Maximum number of invalid indexes left behind.
+    pub max_invalid_indexes: i64,
+    /// Maximum number of long-running transactions observed during the run.
+    pub max_long_transactions: i64,
+}
+
+impl OperationalBudget {
+    /// Default budget used for representative volumes in CI.
+    pub const DEFAULT: OperationalBudget = OperationalBudget {
+        max_migration_millis: 60_000,
+        max_exclusive_locks: 8,
+        max_bloat_ratio: 4.0,
+        max_invalid_indexes: 0,
+        max_long_transactions: 0,
+    };
+
+    /// A deliberately tight budget used to prove violations are detected.
+    pub const TIGHT: OperationalBudget = OperationalBudget {
+        max_migration_millis: 0,
+        max_exclusive_locks: 0,
+        max_bloat_ratio: 1.0,
+        max_invalid_indexes: 0,
+        max_long_transactions: 0,
+    };
+}
+
+/// Measurements collected while applying migrations to a seeded database.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MigrationMeasurement {
+    pub migration: String,
+    pub duration_millis: u128,
+    pub exclusive_locks: i64,
+    pub bloat_ratio: f64,
+    pub invalid_indexes: i64,
+    pub long_transactions: i64,
+}
+
+/// A budget violation with enough context to identify the offending migration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetViolation {
+    pub migration: String,
+    pub metric: &'static str,
+    pub observed: String,
+    pub budget: String,
+}
+
+impl std::fmt::Display for BudgetViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} exceeded {} budget: observed {}, budget {}",
+            self.migration, self.metric, self.observed, self.budget
+        )
+    }
+}
+
+/// Checks a measurement against a budget and returns every violation.
+pub fn check_budget(
+    measurement: &MigrationMeasurement,
+    budget: &OperationalBudget,
+) -> Vec<BudgetViolation> {
+    let mut violations = Vec::new();
+
+    if measurement.duration_millis > budget.max_migration_millis {
+        violations.push(BudgetViolation {
+            migration: measurement.migration.clone(),
+            metric: "duration_ms",
+            observed: measurement.duration_millis.to_string(),
+            budget: budget.max_migration_millis.to_string(),
+        });
+    }
+    if measurement.exclusive_locks > budget.max_exclusive_locks {
+        violations.push(BudgetViolation {
+            migration: measurement.migration.clone(),
+            metric: "exclusive_locks",
+            observed: measurement.exclusive_locks.to_string(),
+            budget: budget.max_exclusive_locks.to_string(),
+        });
+    }
+    if measurement.bloat_ratio > budget.max_bloat_ratio {
+        violations.push(BudgetViolation {
+            migration: measurement.migration.clone(),
+            metric: "bloat_ratio",
+            observed: format!("{:.3}", measurement.bloat_ratio),
+            budget: format!("{:.3}", budget.max_bloat_ratio),
+        });
+    }
+    if measurement.invalid_indexes > budget.max_invalid_indexes {
+        violations.push(BudgetViolation {
+            migration: measurement.migration.clone(),
+            metric: "invalid_indexes",
+            observed: measurement.invalid_indexes.to_string(),
+            budget: budget.max_invalid_indexes.to_string(),
+        });
+    }
+    if measurement.long_transactions > budget.max_long_transactions {
+        violations.push(BudgetViolation {
+            migration: measurement.migration.clone(),
+            metric: "long_transactions",
+            observed: measurement.long_transactions.to_string(),
+            budget: budget.max_long_transactions.to_string(),
+        });
+    }
+
+    violations
+}
+
+/// Ratio of total relation size to live row data for the public schema.
+///
+/// This is a disk-bloat proxy: a migration that rewrites tables without
+/// reclaiming space, or that leaves dead tuples behind, pushes the ratio up.
+pub async fn bloat_ratio(pool: &PgPool) -> f64 {
+    let row = sqlx::query(
+        "SELECT coalesce(sum(pg_total_relation_size(c.oid)), 0)::bigint AS total,
+                coalesce(sum(pg_relation_size(c.oid)), 0)::bigint AS heap
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind = 'r'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("query bloat ratio");
+    let total: i64 = row.get("total");
+    let heap: i64 = row.get("heap");
+    if heap <= 0 {
+        1.0
+    } else {
+        total as f64 / heap as f64
+    }
+}
+
+/// Number of sessions currently holding an exclusive lock on a public table.
+///
+/// Used as a lock proxy while a migration runs: a migration that takes an
+/// `ACCESS EXCLUSIVE` lock on a large table blocks readers and writers.
+pub async fn exclusive_lock_count(pool: &PgPool) -> i64 {
+    let row = sqlx::query(
+        "SELECT count(*)::bigint AS locks
+         FROM pg_locks l
+         JOIN pg_class c ON c.oid = l.relation
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND l.mode = 'AccessExclusiveLock'
+           AND l.granted",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("query exclusive locks");
+    row.get("locks")
+}
+
+/// Number of transactions that have been open longer than the given threshold.
+///
+/// A long-running transaction is the main source of replica lag during a
+/// migration, so this doubles as a replica-lag proxy.
+pub async fn long_transaction_count(pool: &PgPool, threshold_seconds: f64) -> i64 {
+    let row = sqlx::query(
+        "SELECT count(*)::bigint AS long_txns
+         FROM pg_stat_activity
+         WHERE state <> 'idle'
+           AND xact_start IS NOT NULL
+           AND extract(epoch FROM (now() - xact_start)) > $1",
+    )
+    .bind(threshold_seconds)
+    .fetch_one(pool)
+    .await
+    .expect("query long transactions");
+    row.get("long_txns")
+}
+
+/// Applies migrations one at a time, measuring each against the budget.
+///
+/// Returns the measurements and any budget violations. The caller decides
+/// whether violations should fail the test.
+pub async fn apply_with_budget(
+    pool: &PgPool,
+    migrations: &[MigrationFile],
+    budget: &OperationalBudget,
+) -> (Vec<MigrationMeasurement>, Vec<BudgetViolation>) {
+    let mut measurements = Vec::new();
+    let mut violations = Vec::new();
+
+    for migration in migrations {
+        let started = std::time::Instant::now();
+        apply_sql(pool, &migration.sql)
+            .await
+            .unwrap_or_else(|error| panic!("apply {}: {error}", migration.name));
+        let duration_millis = started.elapsed().as_millis();
+
+        let measurement = MigrationMeasurement {
+            migration: migration.name.clone(),
+            duration_millis,
+            exclusive_locks: exclusive_lock_count(pool).await,
+            bloat_ratio: bloat_ratio(pool).await,
+            invalid_indexes: invalid_index_count(pool).await,
+            long_transactions: long_transaction_count(pool, 0.0).await,
+        };
+        violations.extend(check_budget(&measurement, budget));
+        measurements.push(measurement);
+    }
+
+    (measurements, violations)
+}
+
+/// Verifies that a seeded database survives a migration run without losing
+/// rows or breaking derived aggregates.
+///
+/// Returns a list of human-readable problems; an empty list means the upgrade
+/// preserved the data.
+pub async fn verify_upgrade_preserves_data(
+    pool: &PgPool,
+    before: &DataFingerprint,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let after = data_fingerprint(pool).await;
+    if after.pools != before.pools {
+        problems.push(format!(
+            "pools changed: before {:?}, after {:?}",
+            before.pools, after.pools
+        ));
+    }
+    if after.predictions != before.predictions {
+        problems.push(format!(
+            "predictions changed: before {:?}, after {:?}",
+            before.predictions, after.predictions
+        ));
+    }
+    if after.referrals != before.referrals {
+        problems.push(format!(
+            "referrals changed: before {:?}, after {:?}",
+            before.referrals, after.referrals
+        ));
+    }
+    problems.extend(derived_table_violations(pool).await);
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataset_generation_is_deterministic() {
+        let first = VolumeShape::SMALL.dataset();
+        let second = VolumeShape::SMALL.dataset();
+        assert_eq!(first, second);
+        assert_eq!(first.fingerprint(), second.fingerprint());
+    }
+
+    #[test]
+    fn different_seeds_produce_different_datasets() {
+        let mut other = VolumeShape::SMALL.clone();
+        other.seed = 0x5eed_9999;
+        assert_ne!(
+            VolumeShape::SMALL.dataset().fingerprint(),
+            other.dataset().fingerprint()
+        );
+    }
+
+    #[test]
+    fn dataset_sizes_match_the_shape() {
+        let dataset = VolumeShape::REPRESENTATIVE.dataset();
+        assert_eq!(dataset.pools.len(), VolumeShape::REPRESENTATIVE.pools);
+        assert_eq!(
+            dataset.predictions.len(),
+            VolumeShape::REPRESENTATIVE.total_predictions()
+        );
+        assert_eq!(
+            dataset.referrals.len(),
+            VolumeShape::REPRESENTATIVE.total_referrals()
+        );
+    }
+
+    #[test]
+    fn large_volume_generation_is_deterministic() {
+        let first = VolumeShape::LARGE.dataset();
+        let second = VolumeShape::LARGE.dataset();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.predictions.len(), VolumeShape::LARGE.total_predictions());
+    }
+
+    #[test]
+    fn pool_total_stake_matches_prediction_sum() {
+        let dataset = VolumeShape::SMALL.dataset();
+        for pool in &dataset.pools {
+            let sum: i128 = dataset
+                .predictions
+                .iter()
+                .filter(|prediction| prediction.pool_id == pool.pool_id)
+                .map(|prediction| parse_amount(&prediction.amount))
+                .sum();
+            assert_eq!(parse_amount(&pool.total_stake), sum);
+        }
+    }
+
+    #[test]
+    fn amounts_are_formatted_with_seven_decimals() {
+        assert_eq!(format_amount(1), "0.0000001");
+        assert_eq!(format_amount(10_000_000), "1.0000000");
+        assert_eq!(format_amount(12_345_678), "1.2345678");
+    }
+
+    #[test]
+    fn budget_accepts_a_measurement_within_limits() {
+        let measurement = MigrationMeasurement {
+            migration: "001_init.sql".to_string(),
+            duration_millis: 10,
+            exclusive_locks: 1,
+            bloat_ratio: 1.5,
+            invalid_indexes: 0,
+            long_transactions: 0,
+        };
+        assert!(check_budget(&measurement, &OperationalBudget::DEFAULT).is_empty());
+    }
+
+    #[test]
+    fn budget_reports_every_violation() {
+        let measurement = MigrationMeasurement {
+            migration: "002_bad.sql".to_string(),
+            duration_millis: 1,
+            exclusive_locks: 1,
+            bloat_ratio: 2.0,
+            invalid_indexes: 1,
+            long_transactions: 1,
+        };
+        let violations = check_budget(&measurement, &OperationalBudget::TIGHT);
+        let metrics: Vec<&str> = violations.iter().map(|v| v.metric).collect();
+        assert!(metrics.contains(&"duration_ms"));
+        assert!(metrics.contains(&"exclusive_locks"));
+        assert!(metrics.contains(&"bloat_ratio"));
+        assert!(metrics.contains(&"invalid_indexes"));
+        assert!(metrics.contains(&"long_transactions"));
+    }
+
+    #[test]
+    fn budget_violation_display_is_informative() {
+        let violation = BudgetViolation {
+            migration: "003_slow.sql".to_string(),
+            metric: "duration_ms",
+            observed: "120000".to_string(),
+            budget: "60000".to_string(),
+        };
+        let rendered = violation.to_string();
+        assert!(rendered.contains("003_slow.sql"));
+        assert!(rendered.contains("duration_ms"));
+    }
+
+    fn parse_amount(value: &str) -> i128 {
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        let whole: i128 = whole.parse().expect("whole part");
+        let fraction: i128 = format!("{fraction:0<7}")[..7].parse().expect("fraction part");
+        whole * 10_000_000 + fraction
+    }
+}

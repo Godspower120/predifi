@@ -59,6 +59,132 @@ SENSITIVE_TOPICS = {
     ),
 }
 BACKFILL_PATTERN = re.compile(r"\bUPDATE\b[\s\S]*?\bSET\b", re.I)
+
+# Operational budgets for migrations run against representative data volumes.
+# See docs/migrations/operational-budgets.md. A migration may override any
+# budget with a header line, e.g. `-- budget-max-lock-wait-seconds: 30`.
+BUDGETS = {
+    "max-lock-wait-seconds": 5.0,
+    "max-disk-growth-mb": 512.0,
+    "max-rollback-seconds": 300.0,
+    "max-replica-lag-seconds": 10.0,
+}
+BUDGET_HEADER = {
+    "max-lock-wait-seconds": "budget-max-lock-wait-seconds",
+    "max-disk-growth-mb": "budget-max-disk-growth-mb",
+    "max-rollback-seconds": "budget-max-rollback-seconds",
+    "max-replica-lag-seconds": "budget-max-replica-lag-seconds",
+}
+# Representative row counts used by the simulation mode. Override with
+# --volume <table>=<rows> (repeatable) or --volume-scale <factor>.
+DEFAULT_VOLUME = {
+    "markets": 250_000,
+    "outcomes": 1_000_000,
+    "orders": 5_000_000,
+    "trades": 5_000_000,
+    "positions": 2_000_000,
+}
+# Rough per-row cost model (bytes written, seconds of work) used to estimate
+# the metrics when no live database is available. These are deliberately
+# conservative so the gate fails closed on obviously expensive migrations.
+ROW_BYTES = 256
+ROWS_PER_SECOND = 50_000
+LOCK_SECONDS_PER_ROW = 0.000002
+REPLICA_LAG_FACTOR = 0.25
+ROLLBACK_FACTOR = 1.5
+# Statements that take a table-level lock for the duration of a rewrite.
+REWRITE_PATTERN = re.compile(
+    r"\bALTER\s+TABLE\b[\s\S]*?\b(?:ALTER\s+(?:COLUMN\s+)?\w+\s+(?:SET\s+DATA\s+)?TYPE|"
+    r"ADD\s+COLUMN\b[^;]*\bNOT\s+NULL\b[^;]*\bDEFAULT\b|SET\s+NOT\s+NULL)\b",
+    re.I,
+)
+TABLE_REF = re.compile(r"\b(?:ALTER\s+TABLE|UPDATE|DELETE\s+FROM|INSERT\s+INTO|CREATE\s+(?:UNIQUE\s+)?INDEX\s+\w+\s+ON)\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?\"?(\w+)\"?", re.I)
+INDEX_PATTERN = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.I)
+CONCURRENTLY = re.compile(r"\bCONCURRENTLY\b", re.I)
+
+
+def parse_volume(specs: list[str], scale: float) -> dict[str, int]:
+    volume = {table: max(0, int(rows * scale)) for table, rows in DEFAULT_VOLUME.items()}
+    for spec in specs:
+        if "=" not in spec:
+            raise SystemExit(f"--volume expects <table>=<rows>, got {spec!r}")
+        table, rows = spec.split("=", 1)
+        try:
+            volume[table.strip()] = max(0, int(rows))
+        except ValueError:
+            raise SystemExit(f"--volume rows must be an integer, got {rows!r}") from None
+    return volume
+
+
+def budget_limits(meta: dict[str, str], overrides: dict[str, float]) -> dict[str, float]:
+    limits = dict(BUDGETS)
+    for key, header in BUDGET_HEADER.items():
+        raw = meta.get(header)
+        if raw is not None:
+            try:
+                limits[key] = float(raw)
+            except ValueError:
+                pass
+        if key in overrides:
+            limits[key] = overrides[key]
+    return limits
+
+
+def estimate_metrics(sql: str, volume: dict[str, int]) -> dict[str, float]:
+    """Estimate lock wait, disk growth, rollback time and replica lag.
+
+    This is a deterministic cost model over the migration's statements and the
+    representative row counts; it never touches a database. Replace it with
+    measured values from a staging run when those are available.
+    """
+    clean = strip_sql_noise(sql)
+    tables = {m.group(1).lower() for m in TABLE_REF.finditer(clean)}
+    rows = sum(volume.get(table, 0) for table in tables) or sum(volume.values())
+    rewrites = len(REWRITE_PATTERN.findall(clean))
+    indexes = len(INDEX_PATTERN.findall(clean))
+    concurrent = len(CONCURRENTLY.findall(clean))
+    blocking_indexes = max(0, indexes - concurrent)
+
+    lock_wait = rows * LOCK_SECONDS_PER_ROW * (rewrites + blocking_indexes)
+    disk_growth_mb = (rows * ROW_BYTES * (rewrites + indexes)) / (1024 * 1024)
+    rollback_seconds = (rows / ROWS_PER_SECOND) * ROLLBACK_FACTOR * max(1, rewrites + indexes)
+    replica_lag_seconds = (rows / ROWS_PER_SECOND) * REPLICA_LAG_FACTOR * max(1, rewrites + indexes)
+    return {
+        "max-lock-wait-seconds": round(lock_wait, 3),
+        "max-disk-growth-mb": round(disk_growth_mb, 3),
+        "max-rollback-seconds": round(rollback_seconds, 3),
+        "max-replica-lag-seconds": round(replica_lag_seconds, 3),
+    }
+
+
+def check_budgets(
+    sql: str,
+    meta: dict[str, str],
+    volume: dict[str, int],
+    overrides: dict[str, float],
+    where: str,
+    errors: list[str],
+    report: list[dict[str, object]],
+) -> None:
+    limits = budget_limits(meta, overrides)
+    metrics = estimate_metrics(sql, volume)
+    exceeded = [
+        f"{key}={metrics[key]} exceeds budget {limits[key]}"
+        for key in BUDGETS
+        if metrics[key] > limits[key]
+    ]
+    for problem in exceeded:
+        errors.append(f"{where}: {problem} at representative volume; see docs/migrations/operational-budgets.md")
+    report.append(
+        {
+            "migration": where,
+            "volume": volume,
+            "metrics": metrics,
+            "budgets": limits,
+            "within_budget": not exceeded,
+        }
+    )
+=======
 =======
 RECOVERY_SECTIONS = (
     "## Change",
@@ -190,7 +316,40 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=".", help="repository root")
     parser.add_argument("--base", help="git ref of the target branch (enables diff checks 3, 5, 6)")
+    parser.add_argument(
+        "--volume",
+        action="append",
+        default=[],
+        metavar="TABLE=ROWS",
+        help="representative row count for a table (repeatable)",
+    )
+    parser.add_argument(
+        "--volume-scale",
+        type=float,
+        default=1.0,
+        help="multiply the default representative row counts by this factor",
+    )
+    parser.add_argument(
+        "--report",
+        metavar="PATH",
+        help="write a machine-readable JSON budget report to PATH",
+    )
+    parser.add_argument(
+        "--skip-budgets",
+        action="store_true",
+        help="skip the operational budget simulation (not recommended for CI)",
+    )
+    for key in BUDGETS:
+        parser.add_argument(
+            f"--{key}",
+            type=float,
+            default=None,
+            help=f"override the {key} budget for this run",
+        )
     args = parser.parse_args()
+    volume = parse_volume(args.volume, args.volume_scale)
+    overrides = {key: getattr(args, key.replace("-", "_")) for key in BUDGETS if getattr(args, key.replace("-", "_")) is not None}
+    report: list[dict[str, object]] = []
     root = Path(args.root)
     directory = root / MIGRATIONS_DIR
     errors: list[str] = []
@@ -259,6 +418,9 @@ def main() -> int:
             for why in sorted(set(problems)):
                 errors.append(f"{where}: {why}; only allowed in a 'contract' migration")
 
+        if not args.skip_budgets:
+            check_budgets(sql, meta, volume, overrides, where, errors, report)
+
         if phase == "contract":
             target = meta.get("contracts", "")
             if not target:
@@ -275,6 +437,14 @@ def main() -> int:
                 errors.append(f"{where}: add '-- recovery-plan: {RECOVERY_DIR}/<file>.md'")
             else:
                 check_recovery_plan(root, plan, where, errors)
+
+    if args.report:
+        import json
+
+        Path(args.report).write_text(
+            json.dumps({"volume": volume, "migrations": report}, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     if errors:
         print(f"Migration safety check failed ({len(errors)} problem(s)):", file=sys.stderr)

@@ -231,6 +231,82 @@ pub fn access_token_expires_in() -> u64 {
     JWT_ACCESS_TOKEN_EXPIRY_SECS
 }
 
+/// Redis key prefix for consumed signed-message nonces.
+const CONSUMED_NONCE_PREFIX: &str = "jwt:nonce:";
+
+/// Outcome of attempting to consume a single-use signed-message nonce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonceConsumeOutcome {
+    /// The nonce was fresh and is now recorded as consumed.
+    Consumed,
+    /// The nonce had already been consumed (replay).
+    Replayed,
+}
+
+/// Error returned when a nonce cannot be consumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NonceError {
+    /// The nonce is empty or otherwise malformed.
+    InvalidNonce,
+    /// The nonce is already expired at the supplied timestamp.
+    Expired,
+    /// The backing store is unavailable; callers must fail closed.
+    StoreUnavailable,
+}
+
+impl std::fmt::Display for NonceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NonceError::InvalidNonce => write!(f, "nonce must not be empty"),
+            NonceError::Expired => write!(f, "nonce has expired"),
+            NonceError::StoreUnavailable => write!(f, "nonce store unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for NonceError {}
+
+/// Consume a single-use nonce for a signed-message flow.
+///
+/// The nonce is recorded under `jwt:nonce:{nonce}` with a TTL derived from
+/// `expires_at_unix - now_unix`. Consumption is atomic (`SET NX`), so a nonce
+/// can only be consumed once across all replicas sharing the cache.
+///
+/// Fails closed with [`NonceError::StoreUnavailable`] when the cache is
+/// unreachable, so a replay cannot slip through during an outage.
+pub async fn consume_signed_message_nonce(
+    cache: &RedisCache,
+    nonce: &str,
+    now_unix: u64,
+    expires_at_unix: u64,
+) -> Result<NonceConsumeOutcome, NonceError> {
+    if nonce.trim().is_empty() {
+        return Err(NonceError::InvalidNonce);
+    }
+    if expires_at_unix <= now_unix {
+        return Err(NonceError::Expired);
+    }
+    if !cache.is_available() {
+        return Err(NonceError::StoreUnavailable);
+    }
+
+    let ttl = expires_at_unix.saturating_sub(now_unix).max(1);
+    let key = consumed_nonce_key(nonce);
+    let inserted = cache.set_if_absent(&key, &1u8, ttl).await;
+    if inserted {
+        Ok(NonceConsumeOutcome::Consumed)
+    } else {
+        Ok(NonceConsumeOutcome::Replayed)
+    }
+}
+
+fn consumed_nonce_key(nonce: &str) -> String {
+    format!(
+        "{CONSUMED_NONCE_PREFIX}{}",
+        crate::redis_cache::sanitize_key_component(nonce)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +353,40 @@ mod tests {
         assert!(!key.contains('\n'));
         assert!(!key.contains('*'));
         assert!(key.starts_with(REVOKED_JTI_PREFIX));
+    }
+
+    #[test]
+    fn consumed_nonce_key_strips_injection_characters() {
+        let key = consumed_nonce_key("abc\n:*def");
+        assert!(!key.contains('\n'));
+        assert!(!key.contains('*'));
+        assert!(key.starts_with(CONSUMED_NONCE_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn consume_nonce_rejects_empty_nonce() {
+        let cache = RedisCache::disabled();
+        let error = consume_signed_message_nonce(&cache, "   ", 100, 200)
+            .await
+            .expect_err("empty nonce");
+        assert_eq!(error, NonceError::InvalidNonce);
+    }
+
+    #[tokio::test]
+    async fn consume_nonce_rejects_expired_nonce() {
+        let cache = RedisCache::disabled();
+        let error = consume_signed_message_nonce(&cache, "nonce-1", 200, 200)
+            .await
+            .expect_err("expired nonce");
+        assert_eq!(error, NonceError::Expired);
+    }
+
+    #[tokio::test]
+    async fn consume_nonce_fails_closed_without_store() {
+        let cache = RedisCache::disabled();
+        let error = consume_signed_message_nonce(&cache, "nonce-1", 100, 200)
+            .await
+            .expect_err("store required");
+        assert_eq!(error, NonceError::StoreUnavailable);
     }
 }

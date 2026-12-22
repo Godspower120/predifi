@@ -38,6 +38,7 @@ pub mod referrals;
 pub mod request_logger;
 pub mod response;
 pub mod routes;
+pub mod webhook_signing;
 pub mod rpc_quota;
 pub mod rpc_resilience;
 pub mod seed;

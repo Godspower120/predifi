@@ -1,0 +1,26 @@
+name: Telemetry Privacy Review Gate
+
+on:
+  pull_request:
+    paths:
+      - "backend/src/telemetry.rs"
+      - "backend/src/deprecation_telemetry.rs"
+      - "backend/src/metrics.rs"
+      - "frontend/src/**/*telemetry*"
+      - "scripts/check-telemetry-privacy.mjs"
+      - ".github/workflows/telemetry-privacy-gate.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  privacy-gate:
+    name: Check telemetry files for unredacted PII
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run telemetry privacy gate
+        run: node scripts/check-telemetry-privacy.mjs

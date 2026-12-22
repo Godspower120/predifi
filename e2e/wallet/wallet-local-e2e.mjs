@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { selectNetwork, assertNetwork, isolatedCliEnv } from "./network-profile.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,10 +18,9 @@ import {
 } from "@stellar/stellar-sdk";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const rpcUrl = "http://localhost:8000/rpc";
-const friendbotUrl = "http://localhost:8000/friendbot";
-const localPassphrase = "Standalone Network ; February 2017";
-const network = "wallet-e2e-local";
+const networkProfile = selectNetwork(process.env.WALLET_NETWORK ?? "local");
+const { rpcUrl, friendbotUrl, passphrase } = networkProfile;
+const network = `wallet-e2e-${networkProfile.id}`;
 
 // Supported browser/device/wallet profiles. Keep in sync with docs/BROWSER_SUPPORT.md.
 // Each profile is exercised by the critical wallet smoke flows: connect, simulate,
@@ -48,6 +48,7 @@ function publishProfileResult(profile, flows, error, transactions = []) {
   if (!dir) return;
   mkdirSync(dir, { recursive: true });
   const payload = {
+    network: networkProfile.id,
     profile: profile.id,
     browser: profile.browser,
     device: profile.device,
@@ -60,7 +61,7 @@ function publishProfileResult(profile, flows, error, transactions = []) {
     // without re-running it under a debugger.
     transactions,
   };
-  writeFileSync(join(dir, `${profile.id}.json`), `${JSON.stringify(payload, null, 2)}\n`);
+  writeFileSync(join(dir, `${networkProfile.id}-${profile.id}.json`), `${JSON.stringify(payload, null, 2)}\n`);
   if (error) {
     console.error(`[${profile.id}] FAILED — submitted transactions: ${JSON.stringify(transactions)}`);
   }
@@ -70,6 +71,7 @@ function command(program, args, cwd = root, quiet = false) {
   try {
     return execFileSync(program, args, {
       cwd,
+      env: isolatedCliEnv(process.env),
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 600_000,
@@ -106,15 +108,15 @@ async function ready() {
       const health = await rpcProbe("getHealth");
       const currentNetwork = await rpcProbe("getNetwork");
       if (health.status === "healthy") {
-        assert.equal(currentNetwork.passphrase, localPassphrase, "RPC is not the local network");
+        assertNetwork(networkProfile, currentNetwork);
         return;
       }
     } catch (error) {
-      if (error?.code === "ERR_ASSERTION") throw error;
+      if (error.message?.startsWith("RPC network mismatch")) throw error;
     }
     await new Promise((resolve) => setTimeout(resolve, 1_000));
   }
-  throw new Error(`Local Soroban RPC did not become healthy at ${rpcUrl} within 240 seconds`);
+  throw new Error(`${networkProfile.id} Soroban RPC did not become healthy at ${rpcUrl} within 240 seconds`);
 }
 
 function wasm(name) {
@@ -125,7 +127,7 @@ function wasm(name) {
 
 async function fixture(server, configDir) {
   const cli = (...args) => command("stellar", ["--config-dir", configDir, ...args]);
-  cli("network", "add", network, "--rpc-url", rpcUrl, "--network-passphrase", localPassphrase);
+  cli("network", "add", network, "--rpc-url", rpcUrl, "--network-passphrase", passphrase);
   command("stellar", ["contract", "build"], join(root, "contract"));
   command("stellar", ["--config-dir", configDir, "keys", "generate", "admin", "--as-secret"], root, true);
   const admin = cli("keys", "address", "admin");
@@ -244,25 +246,29 @@ async function confirm(server, hash, timeoutMs = 30_000) {
 }
 
 for (const profile of activeProfiles) {
-  test(`local Soroban wallet signing flow [${profile.id}]`, async (t) => {
+  test(`${networkProfile.id} Soroban wallet signing flow [${profile.id}]`, async (t) => {
     const flows = Object.fromEntries(criticalFlows.map((flow) => [flow, "pending"]));
     const configDir = mkdtempSync(join(tmpdir(), "predifi-wallet-e2e-"));
     const submittedTransactions = [];
     try {
-      try {
-        command("docker", ["info", "--format", "{{.ServerVersion}}"]);
-      } catch {
-        throw new Error("Docker Engine is unavailable. Start Docker, or run Soroban Wallet E2E in GitHub Actions on your fork.");
+      if (networkProfile.id === "local") {
+        try {
+          command("docker", ["info", "--format", "{{.ServerVersion}}"]);
+        } catch {
+          throw new Error("Docker Engine is unavailable. Start Docker, or run Soroban Wallet E2E in GitHub Actions on your fork.");
+        }
       }
       try {
         command("stellar", ["--version"]);
       } catch {
-        throw new Error("Stellar CLI is unavailable. Install version 28.1.0 before running the local wallet E2E.");
+        throw new Error("Stellar CLI is unavailable. Install version 28.1.0 before running the wallet E2E.");
       }
-      command("docker", ["compose", "-f", "docker-compose.yml", "-f", "e2e/wallet/compose.yml", "up", "-d", "stellar"]);
-      const server = new rpc.Server(rpcUrl, { allowHttp: true });
+      if (networkProfile.id === "local") {
+        command("docker", ["compose", "-f", "docker-compose.yml", "-f", "e2e/wallet/compose.yml", "up", "-d", "stellar"]);
+      }
+      const server = new rpc.Server(rpcUrl, { allowHttp: networkProfile.allowHttp });
       await ready();
-      console.log(`[${profile.id}] Local Soroban protocol ${(await server.getLatestLedger()).protocolVersion}`);
+      console.log(`[${profile.id}] ${networkProfile.id} Soroban protocol ${(await server.getLatestLedger()).protocolVersion}`);
       const { core, admin, wallet, invoke, createPool, poolId } = await fixture(server, configDir);
       let submissions = 0;
       const submit = async (signed) => {
@@ -276,12 +282,12 @@ for (const profile of activeProfiles) {
         return { hash: sent.hash, ledger: confirmed.ledger };
       };
       const signAndSubmit = async (signer) => {
-        const raw = await transaction(server, localPassphrase, core, wallet, poolId, 0);
+        const raw = await transaction(server, passphrase, core, wallet, poolId, 0);
         const prepared = await server.prepareTransaction(raw);
         const signed = await signer(prepared);
         return submit(signed);
       };
-      const before = await stakes(server, localPassphrase, core, wallet, poolId);
+      const before = await stakes(server, passphrase, core, wallet, poolId);
       assert.deepEqual(before, [0n, 0n]);
 
       await t.test("connect: wallet rejection prevents submission and state change", async () => {
@@ -289,7 +295,7 @@ for (const profile of activeProfiles) {
         await assert.rejects(signAndSubmit(async () => { throw rejected; }),
           (error) => error.code === "USER_REJECTED");
         assert.equal(submissions, 0);
-        assert.deepEqual(await stakes(server, localPassphrase, core, wallet, poolId), before);
+        assert.deepEqual(await stakes(server, passphrase, core, wallet, poolId), before);
         flows.connect = "passed";
         console.log(`[${profile.id}] Wallet rejection: PASS (zero submissions)`);
       });
@@ -301,17 +307,17 @@ for (const profile of activeProfiles) {
         });
         assert.match(hash, /^[a-f0-9]{64}$/i);
         assert.equal(submissions, 1);
-        assert.deepEqual(await stakes(server, localPassphrase, core, wallet, poolId), [10_000_000n, 0n]);
+        assert.deepEqual(await stakes(server, passphrase, core, wallet, poolId), [10_000_000n, 0n]);
         flows.sign = "passed";
         console.log(`[${profile.id}] Confirmed prediction: PASS (hash ${hash}, ledger ${ledger}, outcome 0 stake 10000000)`);
       });
 
       await t.test("simulate: invalid outcome returns contract error without changing stakes", async () => {
-        const raw = await transaction(server, localPassphrase, core, wallet, poolId, 2);
+        const raw = await transaction(server, passphrase, core, wallet, poolId, 2);
         const simulation = await server.simulateTransaction(raw);
         assert.match(simulation.error || "", /#25\b|InvalidOutcome|Contract.*25/i);
         assert.equal(submissions, 1);
-        assert.deepEqual(await stakes(server, localPassphrase, core, wallet, poolId), [10_000_000n, 0n]);
+        assert.deepEqual(await stakes(server, passphrase, core, wallet, poolId), [10_000_000n, 0n]);
         flows.simulate = "passed";
         console.log(`[${profile.id}] Contract InvalidOutcome #25: PASS (unchanged stakes)`);
       });
@@ -330,21 +336,21 @@ for (const profile of activeProfiles) {
       });
 
       await t.test("claim: winnings are paid out once the pool resolves in the wallet's favor", async () => {
-        const pool = await createPool(5);
-        const raw = await transaction(server, localPassphrase, core, wallet, pool.id, 0);
+        const pool = await createPool(networkProfile.id === "testnet" ? 60 : 5);
+        const raw = await transaction(server, passphrase, core, wallet, pool.id, 0);
         const prepared = await server.prepareTransaction(raw);
         prepared.sign(wallet);
         await submit(prepared);
-        assert.deepEqual(await stakes(server, localPassphrase, core, wallet, pool.id), [10_000_000n, 0n]);
+        assert.deepEqual(await stakes(server, passphrase, core, wallet, pool.id), [10_000_000n, 0n]);
 
         // Settlement is only valid once the pool's end_time has actually
         // passed on-chain — wait for the local ledger to get there instead of
         // resolving early (which the contract would reject).
-        await waitForLedgerTime(server, pool.endTime);
+        await waitForLedgerTime(server, pool.endTime, 120_000);
         invoke(core, "resolve_pool", "--operator", admin, "--pool_id", String(pool.id), "--outcome", "0");
 
         const account = await server.getAccount(wallet.publicKey());
-        const claim = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: localPassphrase })
+        const claim = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: passphrase })
           .addOperation(new Contract(core).call("claim_winnings",
             new Address(wallet.publicKey()).toScVal(),
             nativeToScVal(BigInt(pool.id), { type: "u64" })))
@@ -357,7 +363,7 @@ for (const profile of activeProfiles) {
 
         // A second claim must be rejected — the payout already happened.
         const accountAfter = await server.getAccount(wallet.publicKey());
-        const replay = new TransactionBuilder(accountAfter, { fee: BASE_FEE, networkPassphrase: localPassphrase })
+        const replay = new TransactionBuilder(accountAfter, { fee: BASE_FEE, networkPassphrase: passphrase })
           .addOperation(new Contract(core).call("claim_winnings",
             new Address(wallet.publicKey()).toScVal(),
             nativeToScVal(BigInt(pool.id), { type: "u64" })))
@@ -372,16 +378,16 @@ for (const profile of activeProfiles) {
 
       await t.test("refund: stake is returned in full once the pool is canceled", async () => {
         const pool = await createPool(3_600);
-        const raw = await transaction(server, localPassphrase, core, wallet, pool.id, 1);
+        const raw = await transaction(server, passphrase, core, wallet, pool.id, 1);
         const prepared = await server.prepareTransaction(raw);
         prepared.sign(wallet);
         await submit(prepared);
-        assert.deepEqual(await stakes(server, localPassphrase, core, wallet, pool.id), [0n, 10_000_000n]);
+        assert.deepEqual(await stakes(server, passphrase, core, wallet, pool.id), [0n, 10_000_000n]);
 
         invoke(core, "cancel_pool", "--operator", admin, "--pool_id", String(pool.id), "--reason", "E2E refund coverage");
 
         const account = await server.getAccount(wallet.publicKey());
-        const refund = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: localPassphrase })
+        const refund = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: passphrase })
           .addOperation(new Contract(core).call("claim_refund",
             new Address(wallet.publicKey()).toScVal(),
             nativeToScVal(BigInt(pool.id), { type: "u64" })))
@@ -396,6 +402,8 @@ for (const profile of activeProfiles) {
         console.log(`[${profile.id}] Claimed refund: PASS (pool ${pool.id}, hash ${refundHash}, ledger ${refundLedger})`);
       });
 
+      assert.ok(Object.values(flows).every((status) => status === "passed"),
+        "One or more wallet journeys failed; see subtest output");
       publishProfileResult(profile, flows, null, submittedTransactions);
     } catch (error) {
       publishProfileResult(profile, flows, error, submittedTransactions);

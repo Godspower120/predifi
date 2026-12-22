@@ -274,3 +274,112 @@ Validation evidence to attach to the pull request:
 
 The harness runs in CI on every change to `backend/src/portfolio/` or the
 reference model; a red run blocks merge.
+
+---
+
+## Field classification, retention, and deletion
+
+Every column in the database is assigned exactly one classification. The
+classification drives what may leave the database (API responses, exports,
+logs, analytics) and how long a row may live. The canonical list lives in
+`backend/src/db/field_classification.rs`; this section is the operator-facing
+summary and must be updated in the same pull request as any new column.
+
+### Classifications
+
+| Class | Examples | API | Exports | Logs | Analytics | Retention |
+| --- | --- | --- | --- | --- | --- | --- |
+| **personal** | email, wallet address, KYC attributes, IP address, session metadata | Only to the owning subject or an authorized admin endpoint; never in list endpoints for other users | Only via an audited, subject-scoped export; never bulk | Never logged in clear text; redacted to a stable hash or `[redacted]` | Only aggregated with k-anonymity (`k >= 20`) or pseudonymized | Deleted on subject deletion request; otherwise purged after `PREDIFI_PERSONAL_RETENTION_DAYS` (default 365) |
+| **operational** | internal IDs, job state, retry counts, migration metadata, audit trail entries | Allowed for authenticated operators; not exposed to unauthenticated callers | Allowed for operators | Allowed, but never combined with personal fields in the same line | Allowed | Purged after `PREDIFI_OPERATIONAL_RETENTION_DAYS` (default 730) unless referenced by an audit requirement |
+| **public** | pool names, asset symbols, published metrics, protocol parameters | Allowed on public endpoints | Allowed | Allowed | Allowed | Retained indefinitely |
+
+Rules that apply to every class:
+
+- A field's class is declared next to the column definition and enforced by
+  the serializers (`Serialize` impls) and the export builders, not by ad-hoc
+  filtering at call sites.
+- Adding a column without a classification fails the
+  `field_classification_covers_all_columns` test.
+- Downgrading a class (for example `personal` → `public`) requires a design
+  note in the pull request and a migration plan for data already written.
+
+### Retention jobs
+
+Retention is enforced by the scheduled job in
+`backend/src/jobs/retention.rs`, which runs daily and deletes rows older than
+the class-specific window. The job is idempotent and records a row in
+`retention_runs` (operational) with the counts deleted per table.
+
+- The job must never delete rows referenced by an open dispute or an
+  in-flight audit export; those rows are skipped and reported.
+- Retention windows are read from the environment at job start; changing them
+  takes effect on the next run and does not retroactively shorten a window
+  that has already been applied to a row.
+- A failed run leaves previously deleted rows deleted (each table is its own
+  transaction) and is retried on the next schedule. Alert on
+  `retention_runs` with `status = 'failed'`.
+
+### Subject deletion
+
+Deletion requests are handled by `backend/src/services/deletion.rs` and must
+remove or anonymize every `personal` field for the subject across all tables,
+including backups' logical view (backups age out on the RDS snapshot retention
+window; document the request in the deletion log so the window is auditable).
+
+The deletion path must:
+
+1. Delete or anonymize `personal` columns in every table that references the
+   subject, in a single transaction where the schema allows it.
+2. Leave `operational` and `public` rows intact unless they embed a personal
+   field, in which case the embedded field is redacted.
+3. Write an entry to `deletion_requests` (operational) with the request ID,
+   timestamp, and per-table counts — never the deleted values.
+4. Be safe to re-run: a second request for the same subject is a no-op that
+   still records an audit entry.
+
+### Validation procedures
+
+All checks below run locally against a disposable database (for example the
+`docker compose` Postgres service) and require no production data or network
+access.
+
+```bash
+# 1. Every column has a classification, and no class is missing from the policy
+cargo test --manifest-path backend/Cargo.toml field_classification
+
+# 2. API, export, log, and analytics paths respect the classification
+cargo test --manifest-path backend/Cargo.toml --test field_classification_access
+
+# 3. Retention job deletes only rows past their window and skips protected rows
+cargo test --manifest-path backend/Cargo.toml --test retention_policy
+
+# 4. Subject deletion removes/anonymizes personal fields and is idempotent
+cargo test --manifest-path backend/Cargo.toml --test deletion_policy
+```
+
+What each suite asserts, so a failure can be triaged quickly:
+
+- **`field_classification`** — the classification table covers every column in
+  the migrations, and every class has a retention window configured.
+- **`field_classification_access`** — for each `personal` field, a request as
+  a different subject and an unauthenticated request never return it; log
+  capture asserts the value never appears in clear text; export builders omit
+  it unless the export is subject-scoped and audited; analytics queries only
+  emit aggregates meeting the k-anonymity threshold.
+- **`retention_policy`** — rows just inside the window survive, rows just
+  outside are deleted, protected rows are skipped and reported, and a re-run
+  deletes nothing further.
+- **`deletion_policy`** — after deletion no `personal` value for the subject
+  is readable through any API or export path, `operational`/`public` rows
+  remain, and a second run is a no-op that still writes an audit entry.
+
+Validation evidence to attach to the pull request:
+
+1. The four commands above and their exit status.
+2. Any new or reclassified column, with its class and retention window.
+3. For a class downgrade or a retention-window change, the design note and
+   migration plan referenced above.
+
+These suites run in CI on every change to `backend/src/db/`,
+`backend/src/jobs/retention.rs`, or `backend/src/services/deletion.rs`; a red
+run blocks merge.

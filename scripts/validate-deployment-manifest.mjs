@@ -13,7 +13,10 @@
  *   - any declared capability registry version and artifact hash match the
  *     artifact that will actually be deployed;
  *   - the manifest's `network` and `version` match the selected CLI profile;
- *   - the manifest's optional Ed25519 signature covers the manifest body.
+ *   - the manifest's optional Ed25519 signature covers the manifest body;
+ *   - the manifest carries release attestation metadata (source revision,
+ *     builder identity, policy) that agrees with the selected CLI profile and
+ *     with the artifacts that will actually be deployed.
  *
  * Every problem is reported with the failing field path and a non-zero exit
  * code, so CI and operators get an actionable failure instead of a partial
@@ -25,7 +28,8 @@
  *     --profile testnet \
  *     [--profiles deploy/cli-profiles.json] \
  *     [--artifacts-dir <dir>] \
- *     [--allow-unsigned]
+ *     [--allow-unsigned] \
+ *     [--allow-unattested]
  */
 
 import fs from 'node:fs';
@@ -46,6 +50,8 @@ export const DEFAULT_MANIFEST_PATH = path.join(
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const EVEN_HEX_RE = /^(?:[0-9a-fA-F]{2})+$/;
+const REVISION_RE = /^[0-9a-f]{40}$/;
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -96,6 +102,7 @@ export function validateDeploymentManifest(manifest, options = {}) {
     manifestDir = ROOT,
     artifactsDir = manifestDir,
     allowUnsigned = false,
+    allowUnattested = false,
     readFile = fs.readFileSync,
   } = options;
 
@@ -351,6 +358,146 @@ export function validateDeploymentManifest(manifest, options = {}) {
     }
   }
 
+  // ── Release attestation ──────────────────────────────────────────────────
+  // Promotion requires provenance: the artifact must be traceable to a source
+  // revision, a builder identity, and a policy that the selected profile
+  // trusts. Missing or mismatched provenance rejects the deployment.
+  const profile =
+    isPlainObject(profiles) &&
+    isPlainObject(profiles.profiles) &&
+    profileName != null
+      ? profiles.profiles[profileName]
+      : undefined;
+
+  if (manifest.attestation == null) {
+    if (allowUnattested) {
+      pass('manifest is unattested (allowed by --allow-unattested)');
+    } else {
+      fail('manifest.attestation is required (pass --allow-unattested to skip)');
+    }
+  } else if (!isPlainObject(manifest.attestation)) {
+    fail('manifest.attestation must be an object');
+  } else {
+    const attestation = manifest.attestation;
+
+    // Source revision
+    if (
+      typeof attestation.source_revision !== 'string' ||
+      !REVISION_RE.test(attestation.source_revision)
+    ) {
+      fail(
+        'manifest.attestation.source_revision must be a 40-character lowercase hex commit SHA'
+      );
+    } else if (
+      isPlainObject(profile) &&
+      typeof profile.source_revision === 'string' &&
+      profile.source_revision.trim() !== '' &&
+      attestation.source_revision !== profile.source_revision
+    ) {
+      fail(
+        `manifest.attestation.source_revision "${attestation.source_revision}" ` +
+          `does not match CLI profile "${profileName}" source_revision ` +
+          `"${profile.source_revision}"`
+      );
+    } else {
+      pass(`attestation source_revision ${attestation.source_revision}`);
+    }
+
+    // Builder identity
+    if (
+      typeof attestation.builder !== 'string' ||
+      attestation.builder.trim() === ''
+    ) {
+      fail('manifest.attestation.builder is required');
+    } else if (
+      isPlainObject(profile) &&
+      Array.isArray(profile.trusted_builders) &&
+      profile.trusted_builders.length > 0 &&
+      !profile.trusted_builders.includes(attestation.builder)
+    ) {
+      fail(
+        `manifest.attestation.builder "${attestation.builder}" is not a trusted ` +
+          `builder for CLI profile "${profileName}"`
+      );
+    } else {
+      pass(`attestation builder "${attestation.builder}"`);
+    }
+
+    // Policy
+    if (
+      typeof attestation.policy !== 'string' ||
+      attestation.policy.trim() === ''
+    ) {
+      fail('manifest.attestation.policy is required');
+    } else if (
+      isPlainObject(profile) &&
+      typeof profile.attestation_policy === 'string' &&
+      profile.attestation_policy.trim() !== '' &&
+      attestation.policy !== profile.attestation_policy
+    ) {
+      fail(
+        `manifest.attestation.policy "${attestation.policy}" does not match CLI ` +
+          `profile "${profileName}" attestation_policy ` +
+          `"${profile.attestation_policy}"`
+      );
+    } else {
+      pass(`attestation policy "${attestation.policy}"`);
+    }
+
+    // Per-artifact provenance: every deployed artifact must be covered by the
+    // attestation with the exact digest that will be deployed.
+    if (!Array.isArray(attestation.subjects) || attestation.subjects.length === 0) {
+      fail('manifest.attestation.subjects must be a non-empty array');
+    } else {
+      const attested = new Map();
+      attestation.subjects.forEach((subject, index) => {
+        const at = `manifest.attestation.subjects[${index}]`;
+        if (!isPlainObject(subject)) {
+          fail(`${at} must be an object`);
+          return;
+        }
+        if (typeof subject.name !== 'string' || subject.name.trim() === '') {
+          fail(`${at}.name is required`);
+          return;
+        }
+        if (typeof subject.digest !== 'string' || !DIGEST_RE.test(subject.digest)) {
+          fail(`${at}.digest must be "sha256:<64 lowercase hex>"`);
+          return;
+        }
+        if (attested.has(subject.name)) {
+          fail(`${at}.name "${subject.name}" is duplicated`);
+          return;
+        }
+        attested.set(subject.name, subject.digest.slice('sha256:'.length));
+      });
+
+      for (const artifactId of artifactIds) {
+        const declared = artifactHashes.get(artifactId);
+        const attestedDigest = attested.get(artifactId);
+        if (attestedDigest === undefined) {
+          fail(
+            `artifact "${artifactId}" is not covered by manifest.attestation.subjects`
+          );
+        } else if (declared !== undefined && attestedDigest !== declared) {
+          fail(
+            `manifest.attestation.subjects digest for artifact "${artifactId}" ` +
+              `(${attestedDigest}) does not match artifact checksum ${declared}`
+          );
+        } else {
+          pass(`artifact "${artifactId}" is covered by the attestation`);
+        }
+      }
+
+      for (const name of attested.keys()) {
+        if (!artifactIds.has(name)) {
+          fail(
+            `manifest.attestation.subjects references unknown artifact "${name}"`
+          );
+        }
+      }
+    }
+  }
+
   // ── Signature ────────────────────────────────────────────────────────────
   if (manifest.signature == null) {
     if (allowUnsigned) {
@@ -402,7 +549,7 @@ export function validateDeploymentManifest(manifest, options = {}) {
 }
 
 export function parseArgs(argv) {
-  const args = { allowUnsigned: false };
+  const args = { allowUnsigned: false, allowUnattested: false };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     const [flag, inline] = token.includes('=')
@@ -433,6 +580,9 @@ export function parseArgs(argv) {
         break;
       case '--allow-unsigned':
         args.allowUnsigned = true;
+        break;
+      case '--allow-unattested':
+        args.allowUnattested = true;
         break;
       case '--help':
       case '-h':
@@ -469,6 +619,7 @@ function usage() {
     '  --profiles <path>       CLI profiles file (default: deploy/cli-profiles.json)',
     '  --artifacts-dir <path>  Base directory for relative artifact paths',
     '  --allow-unsigned        Accept a manifest without a signature',
+    '  --allow-unattested      Accept a manifest without release attestation',
     '  --help                  Show this message',
   ].join('\n');
 }
@@ -510,6 +661,7 @@ export function runCli(argv = process.argv.slice(2)) {
       ? path.resolve(args.artifactsDir)
       : path.dirname(manifestPath),
     allowUnsigned: args.allowUnsigned,
+    allowUnattested: args.allowUnattested,
   });
 
   for (const check of result.checks) {

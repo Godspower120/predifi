@@ -17,6 +17,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
 
 export const DEFAULT_POLICY_PATH = path.join(ROOT, 'deploy/security/vulnerability-policy.json');
+export const DEFAULT_RUNTIME_POLICY_PATH = path.join(ROOT, 'deploy/security/container-runtime-policy.json');
 
 /**
  * Load and validate vulnerability policy configuration.
@@ -258,6 +259,254 @@ export function formatReport(evaluation) {
 }
 
 /**
+ * Load and validate container runtime policy configuration.
+ */
+export function loadRuntimePolicy(policyPath = DEFAULT_RUNTIME_POLICY_PATH) {
+  if (!fs.existsSync(policyPath)) {
+    throw new Error(`Container runtime policy not found at: ${policyPath}`);
+  }
+  const policy = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+
+  if (!policy.user || typeof policy.user !== 'object') {
+    throw new Error('Runtime policy must define user requirements');
+  }
+  if (!Array.isArray(policy.approvedBaseImages)) {
+    throw new Error('Runtime policy must define approvedBaseImages array');
+  }
+  if (!policy.network || typeof policy.network !== 'object') {
+    throw new Error('Runtime policy must define network exposure requirements');
+  }
+
+  return policy;
+}
+
+/**
+ * Normalizes an image config (Docker/OCI inspect output or plain config object)
+ * into a flat runtime description used by the policy validator.
+ */
+export function extractRuntimeConfig(imageData, defaultImageName = 'unknown-image') {
+  const config = imageData?.Config || imageData?.config || imageData || {};
+  const imageName = imageData?.RepoTags?.[0] || imageData?.Name || imageData?.image || defaultImageName;
+
+  const rawUser = config.User ?? config.user ?? '';
+  const userString = String(rawUser).trim();
+  let user = '';
+  let group = null;
+  if (userString) {
+    const [u, g] = userString.split(':');
+    user = u;
+    group = g ?? null;
+  }
+
+  const hostConfig = imageData?.HostConfig || imageData?.hostConfig || {};
+  const capAdd = [...(hostConfig.CapAdd || config.CapAdd || [])];
+  const capDrop = [...(hostConfig.CapDrop || config.CapDrop || [])];
+  const privileged = Boolean(hostConfig.Privileged ?? config.Privileged ?? false);
+  const readOnlyRootfs = Boolean(hostConfig.ReadonlyRootfs ?? config.ReadonlyRootfs ?? false);
+
+  const exposedPorts = Object.keys(config.ExposedPorts || imageData?.ExposedPorts || {});
+  const publishedPorts = (hostConfig.PortBindings
+    ? Object.entries(hostConfig.PortBindings).flatMap(([containerPort, bindings]) =>
+        (bindings || []).map((b) => `${b.HostIp || '0.0.0.0'}:${b.HostPort || ''}->${containerPort}`))
+    : []);
+
+  const writablePaths = [];
+  if (Array.isArray(config.WritablePaths)) writablePaths.push(...config.WritablePaths);
+  if (Array.isArray(hostConfig.WritablePaths)) writablePaths.push(...hostConfig.WritablePaths);
+  if (Array.isArray(imageData?.WritablePaths)) writablePaths.push(...imageData.WritablePaths);
+
+  const labels = config.Labels || imageData?.Labels || {};
+  const baseImage = labels['org.opencontainers.image.base.name']
+    || labels['base.image']
+    || imageData?.BaseImage
+    || null;
+
+  return {
+    imageName,
+    user,
+    group,
+    rawUser: userString,
+    capAdd,
+    capDrop,
+    privileged,
+    readOnlyRootfs,
+    exposedPorts,
+    publishedPorts,
+    writablePaths,
+    baseImage,
+    labels,
+  };
+}
+
+/**
+ * Evaluates a container runtime configuration against the runtime policy.
+ * Checks effective user, capabilities, writable paths, network exposure and base inventory.
+ */
+export function evaluateRuntimePolicy({ policy, runtimeConfig }) {
+  const violations = [];
+  const checks = [];
+
+  const addViolation = (rule, message, remediation) => {
+    violations.push({ rule, message, remediation });
+  };
+
+  // 1. Effective user must be non-root.
+  const userPolicy = policy.user || {};
+  const requireNonRoot = userPolicy.requireNonRoot !== false;
+  const disallowedUsers = new Set((userPolicy.disallowedUsers || ['root', '0']).map(String));
+  const effectiveUser = runtimeConfig.user || '';
+  const isRootUser = effectiveUser === '' || disallowedUsers.has(effectiveUser);
+  if (requireNonRoot && isRootUser) {
+    addViolation(
+      'user.non-root',
+      `Image runs as root or an unspecified user (effective user: "${runtimeConfig.rawUser || '<unset>'}").`,
+      'Set a non-root USER in the Dockerfile (e.g. USER 10001:10001) and avoid running as UID 0.',
+    );
+  }
+  checks.push({ rule: 'user.non-root', passed: !(requireNonRoot && isRootUser) });
+
+  // 2. Privileged mode must be disabled.
+  if (runtimeConfig.privileged) {
+    addViolation(
+      'capabilities.privileged',
+      'Container is configured with privileged mode enabled.',
+      'Remove --privileged / Privileged: true from the container configuration.',
+    );
+  }
+  checks.push({ rule: 'capabilities.privileged', passed: !runtimeConfig.privileged });
+
+  // 3. Capabilities: required drops must be present, no disallowed adds.
+  const capPolicy = policy.capabilities || {};
+  const requiredDrops = (capPolicy.requireDrop || ['ALL']).map((c) => c.toUpperCase());
+  const dropped = new Set(runtimeConfig.capDrop.map((c) => c.toUpperCase()));
+  const missingDrops = requiredDrops.filter((c) => !dropped.has(c));
+  if (missingDrops.length > 0) {
+    addViolation(
+      'capabilities.drop',
+      `Container does not drop required capabilities: ${missingDrops.join(', ')}.`,
+      `Add CapDrop: [${requiredDrops.map((c) => `"${c}"`).join(', ')}] to the container configuration.`,
+    );
+  }
+  checks.push({ rule: 'capabilities.drop', passed: missingDrops.length === 0 });
+
+  const disallowedAdds = new Set((capPolicy.disallowAdd || ['ALL', 'SYS_ADMIN', 'NET_ADMIN', 'SYS_PTRACE']).map((c) => c.toUpperCase()));
+  const forbiddenAdds = runtimeConfig.capAdd.filter((c) => disallowedAdds.has(c.toUpperCase()));
+  if (forbiddenAdds.length > 0) {
+    addViolation(
+      'capabilities.add',
+      `Container adds disallowed capabilities: ${forbiddenAdds.join(', ')}.`,
+      'Remove the listed capabilities from CapAdd or request an approved policy exception.',
+    );
+  }
+  checks.push({ rule: 'capabilities.add', passed: forbiddenAdds.length === 0 });
+
+  // 4. Writable paths must be restricted to approved locations.
+  const writablePolicy = policy.writablePaths || {};
+  const requireReadOnlyRootfs = writablePolicy.requireReadOnlyRootfs === true;
+  if (requireReadOnlyRootfs && !runtimeConfig.readOnlyRootfs) {
+    addViolation(
+      'writablePaths.readOnlyRootfs',
+      'Container root filesystem is writable; policy requires a read-only root filesystem.',
+      'Set ReadonlyRootfs: true and mount explicit writable volumes for required paths.',
+    );
+  }
+  checks.push({ rule: 'writablePaths.readOnlyRootfs', passed: !requireReadOnlyRootfs || runtimeConfig.readOnlyRootfs });
+
+  const allowedWritable = Array.isArray(writablePolicy.allowed) ? writablePolicy.allowed : [];
+  const disallowedWritable = runtimeConfig.writablePaths.filter((p) => {
+    if (allowedWritable.length === 0) return true;
+    return !allowedWritable.some((allowed) => p === allowed || p.startsWith(allowed.endsWith('/') ? allowed : `${allowed}/`));
+  });
+  if (disallowedWritable.length > 0) {
+    addViolation(
+      'writablePaths.allowed',
+      `Container writes to paths outside the approved list: ${disallowedWritable.join(', ')}.`,
+      `Restrict writable mounts to: ${allowedWritable.join(', ') || '<none configured>'}.`,
+    );
+  }
+  checks.push({ rule: 'writablePaths.allowed', passed: disallowedWritable.length === 0 });
+
+  // 5. Network exposure must match expected policy.
+  const networkPolicy = policy.network || {};
+  const allowedExposedPorts = new Set((networkPolicy.allowedExposedPorts || []).map(String));
+  const unexpectedPorts = runtimeConfig.exposedPorts.filter((p) => !allowedExposedPorts.has(String(p)));
+  if (unexpectedPorts.length > 0) {
+    addViolation(
+      'network.exposedPorts',
+      `Container exposes ports not approved by policy: ${unexpectedPorts.join(', ')}.`,
+      `Remove EXPOSE entries for unapproved ports or update the approved list in the runtime policy.`,
+    );
+  }
+  checks.push({ rule: 'network.exposedPorts', passed: unexpectedPorts.length === 0 });
+
+  const disallowPublicBindings = networkPolicy.disallowPublicBindings !== false;
+  const publicBindings = runtimeConfig.publishedPorts.filter((b) => {
+    const hostIp = b.split(':')[0];
+    return hostIp === '0.0.0.0' || hostIp === '::' || hostIp === '';
+  });
+  if (disallowPublicBindings && publicBindings.length > 0) {
+    addViolation(
+      'network.publicBindings',
+      `Container publishes ports on all interfaces: ${publicBindings.join(', ')}.`,
+      'Bind published ports to a specific internal interface (e.g. 127.0.0.1) or remove the binding.',
+    );
+  }
+  checks.push({ rule: 'network.publicBindings', passed: !disallowPublicBindings || publicBindings.length === 0 });
+
+  // 6. Base image must be in the approved inventory.
+  const approvedBaseImages = policy.approvedBaseImages || [];
+  const baseImage = runtimeConfig.baseImage || '';
+  const baseApproved = baseImage && approvedBaseImages.some((approved) => {
+    if (approved === baseImage) return true;
+    if (approved.endsWith('*')) return baseImage.startsWith(approved.slice(0, -1));
+    return false;
+  });
+  if (!baseApproved) {
+    addViolation(
+      'baseImage.approved',
+      `Base image "${baseImage || '<unknown>'}" is not in the approved base image inventory.`,
+      `Use an approved base image (${approvedBaseImages.join(', ') || '<none configured>'}) or add it to the policy after review.`,
+    );
+  }
+  checks.push({ rule: 'baseImage.approved', passed: Boolean(baseApproved) });
+
+  return {
+    imageName: runtimeConfig.imageName,
+    decision: violations.length > 0 ? 'deny' : 'allow',
+    violationsCount: violations.length,
+    violations,
+    checks,
+  };
+}
+
+/**
+ * Generate human-readable runtime policy report.
+ */
+export function formatRuntimeReport(evaluation) {
+  const lines = [];
+  lines.push('================================================================================');
+  lines.push('               CONTAINER RUNTIME POLICY REPORT                                  ');
+  lines.push('================================================================================');
+  lines.push(`Image:         ${evaluation.imageName}`);
+  lines.push(`Decision:      ${evaluation.decision.toUpperCase()}`);
+  lines.push(`Violations:    ${evaluation.violationsCount}`);
+  lines.push('--------------------------------------------------------------------------------');
+  for (const check of evaluation.checks) {
+    lines.push(` [${check.passed ? 'PASS' : 'FAIL'}] ${check.rule}`);
+  }
+  lines.push('================================================================================');
+  if (evaluation.violations.length > 0) {
+    lines.push('\n[!] RUNTIME POLICY VIOLATIONS (FAIL GATES):');
+    for (const v of evaluation.violations) {
+      lines.push(` - ${v.rule}: ${v.message}`);
+      lines.push(`   Remediation: ${v.remediation}`);
+    }
+  }
+  lines.push('================================================================================\n');
+  return lines.join('\n');
+}
+
+/**
  * Main CLI entry point.
  */
 function arg(name) {
@@ -266,7 +515,71 @@ function arg(name) {
   return undefined;
 }
 
+export function runRuntimeCli() {
+  const policyFile = arg('runtime-policy') || DEFAULT_RUNTIME_POLICY_PATH;
+  const configFile = arg('runtime-config');
+  const configDir = arg('runtime-configs');
+
+  let policy;
+  try {
+    policy = loadRuntimePolicy(policyFile);
+  } catch (err) {
+    console.error(`FAIL: Unable to load runtime policy: ${err.message}`);
+    process.exit(1);
+  }
+
+  const configPaths = [];
+  if (configFile) {
+    configPaths.push(configFile);
+  } else if (configDir && fs.existsSync(configDir)) {
+    for (const entry of fs.readdirSync(configDir)) {
+      if (entry.endsWith('.json')) {
+        configPaths.push(path.join(configDir, entry));
+      }
+    }
+  } else {
+    console.error('Error: specify --runtime-config <file.json> or --runtime-configs <dir>');
+    process.exit(2);
+  }
+
+  let anyDenied = false;
+  let totalViolations = 0;
+  for (const p of configPaths) {
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    } catch (err) {
+      console.error(`Error reading runtime config ${p}: ${err.message}`);
+      process.exit(1);
+    }
+    const runtimeConfig = extractRuntimeConfig(data, path.basename(p, '.json'));
+    const evaluation = evaluateRuntimePolicy({ policy, runtimeConfig });
+    const reportOutput = formatRuntimeReport(evaluation);
+    console.log(reportOutput);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      try {
+        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\`\`\`\n${reportOutput}\n\`\`\`\n`);
+      } catch {}
+    }
+    if (evaluation.decision === 'deny') {
+      anyDenied = true;
+      totalViolations += evaluation.violationsCount;
+    }
+  }
+
+  if (anyDenied) {
+    console.error(`FAIL: Container runtime policy gate failed with ${totalViolations} violation(s).`);
+    process.exit(1);
+  }
+
+  console.log('SUCCESS: Container runtime policy gate passed.');
+  process.exit(0);
+}
+
 export function runCli() {
+  if (process.argv.includes('--runtime-config') || process.argv.includes('--runtime-configs')) {
+    return runRuntimeCli();
+  }
   const policyFile = arg('policy') || DEFAULT_POLICY_PATH;
   const reportsDir = arg('reports');
   const reportFile = arg('report');

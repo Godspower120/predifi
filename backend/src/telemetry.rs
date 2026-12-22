@@ -162,6 +162,26 @@ const UNBOUNDED_IDENTIFIER_KEYS: &[&str] = &[
     "user.id",
 ];
 
+/// Attribute keys classified as **personal** data by the field classification
+/// policy (see `docs/field-classification.md`).  Personal fields must never be
+/// exported to telemetry backends (traces, metrics labels, analytics events),
+/// even in truncated form, so they are dropped outright.
+const PERSONAL_ATTRIBUTE_KEYS: &[&str] = &[
+    "user.email",
+    "user.phone",
+    "user.name",
+    "user.display_name",
+    "user.ip",
+    "client.ip",
+    "ip.address",
+    "email",
+    "phone",
+    "wallet.address",
+    "wallet.public_key",
+    "user.id",
+    "account.id",
+];
+
 /// Maximum length retained for unbounded identifier attributes.
 const MAX_IDENTIFIER_LEN: usize = 16;
 
@@ -173,10 +193,19 @@ pub fn is_sensitive_attribute(key: &str) -> bool {
         .any(|k| lower == *k || lower.contains(k))
 }
 
-/// Redact a single attribute value: drop sensitive keys entirely, truncate
-/// unbounded identifiers, and pass everything else through unchanged.
+/// Return `true` if the attribute key is classified as personal data and must
+/// never be exported to traces, metrics labels, or analytics events.
+pub fn is_personal_attribute(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    PERSONAL_ATTRIBUTE_KEYS
+        .iter()
+        .any(|k| lower == *k || lower.ends_with(&format!(".{k}")))
+}
+
+/// Redact a single attribute value: drop sensitive and personal keys entirely,
+/// truncate unbounded identifiers, and pass everything else through unchanged.
 pub fn redact_attribute(key: &str, value: &str) -> Option<String> {
-    if is_sensitive_attribute(key) {
+    if is_sensitive_attribute(key) || is_personal_attribute(key) {
         return None;
     }
     let lower = key.to_ascii_lowercase();
@@ -185,6 +214,33 @@ pub fn redact_attribute(key: &str, value: &str) -> Option<String> {
         return Some(truncated);
     }
     Some(value.to_string())
+}
+
+/// Redact a set of span attributes according to the field classification
+/// policy.  Personal and sensitive keys are omitted; operational and public
+/// keys are preserved (with unbounded identifiers truncated).
+pub fn redact_attributes(attributes: &[(String, String)]) -> Vec<(String, String)> {
+    attributes
+        .iter()
+        .filter_map(|(k, v)| redact_attribute(k, v).map(|redacted| (k.clone(), redacted)))
+        .collect()
+}
+
+/// Return `true` if a metric label key may be exported.
+///
+/// Metric labels are high-cardinality and long-lived, so personal fields are
+/// never permitted as labels.  Operational and public labels are allowed.
+pub fn is_allowed_metric_label(key: &str) -> bool {
+    !is_sensitive_attribute(key) && !is_personal_attribute(key)
+}
+
+/// Filter a set of metric labels, dropping any personal or sensitive keys.
+pub fn filter_metric_labels(labels: &[(String, String)]) -> Vec<(String, String)> {
+    labels
+        .iter()
+        .filter(|(k, _)| is_allowed_metric_label(k))
+        .cloned()
+        .collect()
 }
 
 /// Build a sampler from the `OTEL_TRACES_SAMPLER_ARG` env var (ratio 0.0–1.0).
@@ -544,5 +600,74 @@ mod tests {
         // No active span → no traceparent, but extraction must not panic.
         let _ = span_from_payload(&payload);
         let _ = extract_trace_context(&payload);
+    }
+
+    /// Personal fields are never exported as span attributes, even truncated.
+    #[test]
+    fn personal_attributes_are_omitted_from_spans() {
+        assert!(redact_attribute("user.email", "alice@example.com").is_none());
+        assert!(redact_attribute("user.phone", "+15551234567").is_none());
+        assert!(redact_attribute("client.ip", "203.0.113.7").is_none());
+        assert!(redact_attribute("wallet.address", "GABCDEFGHIJKLMNOPQRSTUVWXYZ").is_none());
+        assert!(redact_attribute("user.id", "user-1234567890").is_none());
+        assert!(is_personal_attribute("user.email"));
+        assert!(is_personal_attribute("http.user.email"));
+        assert!(!is_personal_attribute("http.method"));
+    }
+
+    /// Operational and public fields remain available after redaction.
+    #[test]
+    fn operational_and_public_attributes_are_preserved() {
+        assert_eq!(redact_attribute("http.method", "GET").unwrap(), "GET");
+        assert_eq!(redact_attribute("http.route", "/api/v1/markets").unwrap(), "/api/v1/markets");
+        assert_eq!(redact_attribute("http.status_code", "200").unwrap(), "200");
+        assert_eq!(redact_attribute("db.system", "postgresql").unwrap(), "postgresql");
+        assert_eq!(redact_attribute("market.id", "mkt-42").unwrap(), "mkt-42");
+    }
+
+    /// `redact_attributes` drops personal/sensitive keys and keeps the rest.
+    #[test]
+    fn redact_attributes_filters_mixed_attribute_sets() {
+        let attrs = vec![
+            ("user.email".to_string(), "alice@example.com".to_string()),
+            ("http.method".to_string(), "POST".to_string()),
+            ("authorization".to_string(), "Bearer token".to_string()),
+            ("http.route".to_string(), "/api/v1/orders".to_string()),
+            ("wallet.address".to_string(), "GABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string()),
+        ];
+        let redacted = redact_attributes(&attrs);
+        assert_eq!(
+            redacted,
+            vec![
+                ("http.method".to_string(), "POST".to_string()),
+                ("http.route".to_string(), "/api/v1/orders".to_string()),
+            ]
+        );
+    }
+
+    /// Metric labels must never carry personal or sensitive fields.
+    #[test]
+    fn metric_labels_exclude_personal_fields() {
+        assert!(!is_allowed_metric_label("user.email"));
+        assert!(!is_allowed_metric_label("client.ip"));
+        assert!(!is_allowed_metric_label("wallet.address"));
+        assert!(!is_allowed_metric_label("authorization"));
+        assert!(is_allowed_metric_label("http.route"));
+        assert!(is_allowed_metric_label("market.id"));
+
+        let labels = vec![
+            ("user.email".to_string(), "alice@example.com".to_string()),
+            ("http.route".to_string(), "/api/v1/markets".to_string()),
+            ("client.ip".to_string(), "203.0.113.7".to_string()),
+            ("market.id".to_string(), "mkt-42".to_string()),
+        ];
+        let filtered = filter_metric_labels(&labels);
+        assert_eq!(
+            filtered,
+            vec![
+                ("http.route".to_string(), "/api/v1/markets".to_string()),
+                ("market.id".to_string(), "mkt-42".to_string()),
+            ]
+        );
     }
 }

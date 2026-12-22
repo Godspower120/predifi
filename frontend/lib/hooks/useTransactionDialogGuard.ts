@@ -26,6 +26,35 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+/**
+ * Test-only hooks (issue #479) for asserting accessibility behavior across
+ * transaction recovery states. These are inert in production unless a test
+ * registers a listener.
+ */
+export type TransactionDialogGuardEvent =
+  | { type: "focus-trap"; direction: "forward" | "backward" }
+  | { type: "escape-blocked" }
+  | { type: "dismiss-blocked" }
+  | { type: "dismissed" }
+  | { type: "focus-restored" };
+
+type GuardEventListener = (event: TransactionDialogGuardEvent) => void;
+const guardListeners = new Set<GuardEventListener>();
+
+/** @internal Test helper: subscribe to guard lifecycle events. */
+export function subscribeTransactionDialogGuardEvents(
+  listener: GuardEventListener,
+): () => void {
+  guardListeners.add(listener);
+  return () => {
+    guardListeners.delete(listener);
+  };
+}
+
+function emitGuardEvent(event: TransactionDialogGuardEvent): void {
+  guardListeners.forEach((listener) => listener(event));
+}
+
 export interface UseTransactionDialogGuardOptions {
   /** Whether the dialog is currently open. */
   isOpen: boolean;
@@ -117,7 +146,12 @@ export function useTransactionDialogGuard({
       // Block Escape while a transaction is in flight.
       if (event.key === "Escape") {
         event.preventDefault();
-        if (!isInFlight) onDismiss?.();
+        if (!isInFlight) {
+          emitGuardEvent({ type: "dismissed" });
+          onDismiss?.();
+        } else {
+          emitGuardEvent({ type: "escape-blocked" });
+        }
         return;
       }
 
@@ -135,11 +169,13 @@ export function useTransactionDialogGuard({
       if (event.shiftKey) {
         if (document.activeElement === first) {
           event.preventDefault();
+          emitGuardEvent({ type: "focus-trap", direction: "backward" });
           last.focus();
         }
       } else {
         if (document.activeElement === last) {
           event.preventDefault();
+          emitGuardEvent({ type: "focus-trap", direction: "forward" });
           first.focus();
         }
       }
@@ -151,6 +187,7 @@ export function useTransactionDialogGuard({
       // Restore focus to the trigger element when the dialog closes.
       if (previousFocusRef.current instanceof HTMLElement) {
         previousFocusRef.current.focus();
+        emitGuardEvent({ type: "focus-restored" });
       }
     };
   }, [isOpen, isInFlight, onDismiss]);
@@ -191,7 +228,11 @@ export function useTransactionDialogGuard({
   }, [isOpen]);
 
   const safeDismiss = useCallback(() => {
-    if (isInFlight) return;
+    if (isInFlight) {
+      emitGuardEvent({ type: "dismiss-blocked" });
+      return;
+    }
+    emitGuardEvent({ type: "dismissed" });
     onDismiss?.();
   }, [isInFlight, onDismiss]);
 

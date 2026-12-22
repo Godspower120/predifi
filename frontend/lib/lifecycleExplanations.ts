@@ -190,3 +190,100 @@ export function getStatusAnnouncement(state: string | null | undefined): string 
  * All known lifecycle states, useful for tests and iteration.
  */
 export const KNOWN_LIFECYCLE_STATES: LifecycleState[] = Object.keys(CATALOG) as LifecycleState[];
+
+/**
+ * Minimal clock abstraction used by lifecycle logic and tests.
+ * All time-dependent lifecycle checks should read the current time from a clock
+ * rather than calling `Date.now()` directly, so tests can drive deadlines
+ * deterministically without sleeps.
+ */
+export interface Clock {
+  /** Current time in milliseconds since the Unix epoch. */
+  now(): number;
+}
+
+/**
+ * Create a controllable clock for tests.
+ *
+ * The returned clock starts at `startMs` (defaults to the epoch) and only moves
+ * when the test explicitly advances it, so boundary tests (immediately before,
+ * at, and after a deadline) are fully deterministic and require no sleeps.
+ *
+ * @param startMs Initial time in milliseconds since the Unix epoch.
+ */
+export function createTestClock(startMs: number = 0): Clock & {
+  /** Advance the clock by `deltaMs` milliseconds (must be non-negative). */
+  advance(deltaMs: number): number;
+  /** Set the clock to an absolute time in milliseconds since the Unix epoch. */
+  set(timeMs: number): number;
+} {
+  let current = startMs;
+  return {
+    now: () => current,
+    advance(deltaMs: number): number {
+      if (!Number.isFinite(deltaMs) || deltaMs < 0) {
+        throw new RangeError('Test clock can only advance by a finite, non-negative amount.');
+      }
+      current += deltaMs;
+      return current;
+    },
+    set(timeMs: number): number {
+      if (!Number.isFinite(timeMs)) {
+        throw new RangeError('Test clock time must be a finite number.');
+      }
+      current = timeMs;
+      return current;
+    },
+  };
+}
+
+/**
+ * Resolve the lifecycle state for a market given its deadlines and the current
+ * time from the supplied clock. Deadlines are inclusive: a market is still
+ * `open`/`claimable` at the exact deadline instant and transitions only once
+ * the clock is strictly past it.
+ */
+export interface LifecycleDeadlines {
+  /** Close time of the market, in milliseconds since the Unix epoch. */
+  closeAtMs: number;
+  /** Claim deadline, in milliseconds since the Unix epoch (optional). */
+  claimDeadlineMs?: number;
+  /** Whether the market has been resolved on-chain. */
+  resolved?: boolean;
+  /** Whether the outcome is currently disputed. */
+  disputed?: boolean;
+  /** Whether the market has been cancelled. */
+  cancelled?: boolean;
+  /** Whether the position has already been claimed. */
+  claimed?: boolean;
+}
+
+export function resolveLifecycleState(
+  deadlines: LifecycleDeadlines,
+  clock: Clock,
+  closingSoonWindowMs: number = 60 * 60 * 1000,
+): LifecycleState {
+  if (deadlines.cancelled) {
+    return 'cancelled';
+  }
+  if (deadlines.claimed) {
+    return 'claimed';
+  }
+  if (deadlines.disputed) {
+    return 'disputed';
+  }
+  const now = clock.now();
+  if (deadlines.resolved) {
+    if (deadlines.claimDeadlineMs !== undefined && now > deadlines.claimDeadlineMs) {
+      return 'claim_expired';
+    }
+    return 'claimable';
+  }
+  if (now > deadlines.closeAtMs) {
+    return 'closed';
+  }
+  if (now >= deadlines.closeAtMs - closingSoonWindowMs) {
+    return 'closing_soon';
+  }
+  return 'open';
+}

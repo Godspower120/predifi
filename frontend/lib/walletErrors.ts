@@ -294,6 +294,21 @@ export function classifyWalletError(err: unknown): WalletError {
   return unknownWalletError(err);
 }
 
+/**
+ * Convenience helper for tests and UI: classify an error and return the
+ * recovery state key when it maps to one of the tracked recovery states.
+ */
+export function toRecoveryState(err: unknown): RecoveryState | null {
+  const { code } = classifyWalletError(err);
+  for (const [state, stateCode] of Object.entries(RECOVERY_STATE_CODES) as [
+    RecoveryState,
+    Exclude<WalletErrorCode, "UNKNOWN">,
+  ][]) {
+    if (stateCode === code) return state;
+  }
+  return null;
+}
+
 /** Detect whether a Stellar wallet extension appears available. */
 export function isStellarWalletInstalled(): boolean {
   if (typeof window === "undefined") return false;
@@ -347,4 +362,28 @@ export async function withWalletTimeout<T>(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * Recovery states that the accessibility tests exercise end-to-end.
+ * Each entry maps a recovery state to the error code that represents it.
+ */
+export const RECOVERY_STATE_CODES = {
+  networkMismatch: "NETWORK_MISMATCH",
+  extensionMissing: "EXTENSION_NOT_INSTALLED",
+  userRejected: "USER_REJECTED",
+  timeout: "TRANSACTION_TIMEOUT",
+  insufficientBalance: "INSUFFICIENT_BALANCE",
+  staleSequence: "STALE_SEQUENCE",
+} as const satisfies Record<string, Exclude<WalletErrorCode, "UNKNOWN">>;
+
+export type RecoveryState = keyof typeof RECOVERY_STATE_CODES;
+
+/**
+ * Return the structured, user-facing recovery copy for a recovery state.
+ * Used by accessibility tests to assert titles, messages, and recovery
+ * actions are non-empty and announced consistently.
+ */
+export function getRecoveryCopy(state: RecoveryState): WalletError {
+  return makeWalletError(RECOVERY_STATE_CODES[state]);
 }

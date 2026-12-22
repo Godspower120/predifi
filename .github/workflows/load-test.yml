@@ -19,6 +19,18 @@ env:
     backend:50:1
     worker:10:2
     scheduler:5:1
+  # WebSocket reconnect/subscription storm parameters (issue #474).
+  WS_STORM_CLIENTS: 200
+  WS_STORM_RECONNECTS: 5
+  WS_STORM_SUBSCRIPTIONS: 50
+  WS_STORM_BURST_EVENTS: 2000
+  WS_STORM_DURATION_SECS: 60
+  # Documented pass thresholds for the storm run.
+  WS_STORM_MAX_RSS_MB: 512
+  WS_STORM_MAX_P95_LATENCY_MS: 250
+  WS_STORM_MAX_DUPLICATE_EVENTS: 0
+  WS_STORM_MAX_MISSED_EVENTS: 0
+  WS_STORM_MIN_FAIRNESS_RATIO: 0.9
 
 permissions:
   contents: read
@@ -174,6 +186,77 @@ scheduler:5:2"
           path: |
             backend/capacity-test-results.txt
             backend/perf-report.json
+
+      - name: Execute WebSocket Storm Test
+        env:
+          WS_STORM_TEST: "1"
+          WS_STORM_CLIENTS: ${{ env.WS_STORM_CLIENTS }}
+          WS_STORM_RECONNECTS: ${{ env.WS_STORM_RECONNECTS }}
+          WS_STORM_SUBSCRIPTIONS: ${{ env.WS_STORM_SUBSCRIPTIONS }}
+          WS_STORM_BURST_EVENTS: ${{ env.WS_STORM_BURST_EVENTS }}
+          WS_STORM_DURATION_SECS: ${{ env.WS_STORM_DURATION_SECS }}
+          WS_STORM_METRICS_PATH: "ws-storm-metrics.json"
+          WS_STORM_MAX_RSS_MB: ${{ env.WS_STORM_MAX_RSS_MB }}
+          WS_STORM_MAX_P95_LATENCY_MS: ${{ env.WS_STORM_MAX_P95_LATENCY_MS }}
+          WS_STORM_MAX_DUPLICATE_EVENTS: ${{ env.WS_STORM_MAX_DUPLICATE_EVENTS }}
+          WS_STORM_MAX_MISSED_EVENTS: ${{ env.WS_STORM_MAX_MISSED_EVENTS }}
+          WS_STORM_MIN_FAIRNESS_RATIO: ${{ env.WS_STORM_MIN_FAIRNESS_RATIO }}
+        run: |
+          set -euo pipefail
+          cargo test --test ws_storm_tests -- --nocapture 2>&1 | tee ws-storm-results.txt
+
+      - name: Enforce WebSocket Storm Thresholds
+        run: |
+          set -euo pipefail
+          metrics="ws-storm-metrics.json"
+          if [ ! -f "${metrics}" ]; then
+            echo "::error::WebSocket storm metrics file ${metrics} was not produced"
+            exit 1
+          fi
+
+          node - <<'EOF'
+          const fs = require('fs');
+          const m = JSON.parse(fs.readFileSync('ws-storm-metrics.json', 'utf8'));
+          const checks = [
+            ['max_rss_mb', Number(process.env.WS_STORM_MAX_RSS_MB), 'peak RSS (MB)'],
+            ['p95_latency_ms', Number(process.env.WS_STORM_MAX_P95_LATENCY_MS), 'p95 latency (ms)'],
+            ['duplicate_events', Number(process.env.WS_STORM_MAX_DUPLICATE_EVENTS), 'duplicate events'],
+            ['missed_events', Number(process.env.WS_STORM_MAX_MISSED_EVENTS), 'missed events'],
+          ];
+          const failures = [];
+          for (const [key, limit, label] of checks) {
+            const value = Number(m[key]);
+            if (!Number.isFinite(value)) {
+              failures.push(`${label}: metric "${key}" missing or non-numeric`);
+              continue;
+            }
+            console.log(`${label}: ${value} (threshold ${limit})`);
+            if (value > limit) failures.push(`${label}: ${value} exceeds threshold ${limit}`);
+          }
+          const fairness = Number(m.fairness_ratio);
+          const minFairness = Number(process.env.WS_STORM_MIN_FAIRNESS_RATIO);
+          if (!Number.isFinite(fairness)) {
+            failures.push('fairness ratio: metric "fairness_ratio" missing or non-numeric');
+          } else {
+            console.log(`fairness ratio: ${fairness} (min ${minFairness})`);
+            if (fairness < minFairness) failures.push(`fairness ratio: ${fairness} below minimum ${minFairness}`);
+          }
+          if (failures.length) {
+            for (const f of failures) console.log(`::error::${f}`);
+            process.exit(1);
+          }
+          console.log('WebSocket storm thresholds passed.');
+          EOF
+
+      - name: Upload WebSocket Storm Artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ws-storm-results
+          path: |
+            backend/ws-storm-results.txt
+            backend/ws-storm-metrics.json
+          if-no-files-found: warn
 
       - name: Comment Perf Budgets on PR
         if: github.event_name == 'pull_request'

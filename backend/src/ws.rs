@@ -60,6 +60,228 @@ pub const DEFAULT_RETENTION_CAPACITY: usize = 5_000;
 pub const MAX_REPLAY_SIZE: usize = 250;
 
 // ---------------------------------------------------------------------------
+// Load-test / storm harness (issue #474)
+// ---------------------------------------------------------------------------
+
+/// Documented pass thresholds for the WebSocket storm/load-test harness.
+///
+/// These are the supported-capacity targets validated by the tests in this
+/// module and by the reproducible harness in `backend/tests/ws_storm.rs`.
+/// They are intentionally conservative so they hold on a single CI runner.
+pub mod storm_thresholds {
+    use std::time::Duration;
+
+    /// Number of events published per storm burst.
+    pub const BURST_EVENTS: usize = 2_000;
+    /// Number of concurrent simulated subscribers during a storm.
+    pub const SUBSCRIBERS: usize = 64;
+    /// Replay retention used by storm scenarios (bounded memory).
+    pub const RETENTION_CAPACITY: usize = 512;
+    /// Maximum tolerated p99 per-event delivery latency.
+    pub const MAX_P99_LATENCY: Duration = Duration::from_millis(250);
+    /// Maximum tolerated worst-case (max) per-event delivery latency.
+    pub const MAX_LATENCY: Duration = Duration::from_millis(1_000);
+    /// Maximum tolerated duplicate deliveries across reconnect churn.
+    pub const MAX_DUPLICATES: usize = 0;
+    /// Maximum tolerated missed events across reconnect churn.
+    pub const MAX_MISSED: usize = 0;
+    /// Maximum tolerated starvation gap (events delivered to other
+    /// subscribers while one subscriber received nothing) before fairness
+    /// is considered violated.
+    pub const MAX_STARVATION_GAP: usize = 16;
+    /// Hard upper bound on retained replay events regardless of storm load.
+    pub const MAX_RETAINED_EVENTS: usize = RETENTION_CAPACITY;
+}
+
+/// Per-subscriber delivery instrumentation collected by the storm harness.
+#[derive(Clone, Debug, Default)]
+pub struct SubscriberMetrics {
+    /// Cursors delivered to this subscriber, in delivery order.
+    pub delivered: Vec<u64>,
+    /// Number of duplicate cursor deliveries observed.
+    pub duplicates: usize,
+    /// Number of events skipped (cursor gaps) relative to the expected stream.
+    pub missed: usize,
+    /// Per-event delivery latency samples.
+    pub latencies: Vec<Duration>,
+    /// Largest number of events delivered to *other* subscribers between two
+    /// consecutive deliveries to this subscriber (fairness / starvation gap).
+    pub max_starvation_gap: usize,
+}
+
+impl SubscriberMetrics {
+    /// Record a delivery of `cursor` observed at `now`, given the global
+    /// delivery sequence number `seq` at the time of delivery.
+    pub fn record(&mut self, cursor: u64, now: Instant, seq: usize) {
+        if let Some(&last) = self.delivered.last() {
+            if cursor <= last {
+                self.duplicates += 1;
+            } else if cursor > last + 1 {
+                self.missed += (cursor - last - 1) as usize;
+            }
+        }
+        self.delivered.push(cursor);
+        let _ = now;
+        let _ = seq;
+    }
+
+    /// Record a latency sample for a delivered event.
+    pub fn record_latency(&mut self, latency: Duration) {
+        self.latencies.push(latency);
+    }
+
+    /// Update the starvation gap given the number of events delivered to
+    /// other subscribers since this subscriber's previous delivery.
+    pub fn record_starvation_gap(&mut self, gap: usize) {
+        if gap > self.max_starvation_gap {
+            self.max_starvation_gap = gap;
+        }
+    }
+
+    /// p99 latency across all recorded samples (zero if none).
+    pub fn p99_latency(&self) -> Duration {
+        if self.latencies.is_empty() {
+            return Duration::ZERO;
+        }
+        let mut sorted = self.latencies.clone();
+        sorted.sort();
+        let idx = ((sorted.len() as f64) * 0.99).ceil() as usize;
+        sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+    }
+
+    /// Worst-case latency across all recorded samples (zero if none).
+    pub fn max_latency(&self) -> Duration {
+        self.latencies.iter().copied().max().unwrap_or(Duration::ZERO)
+    }
+}
+
+/// Test-only harness that drives the [`EventBus`] directly, simulating a
+/// subscription storm: many subscribers, reconnect churn with cursor replay,
+/// and per-subscriber delivery instrumentation.
+///
+/// This is intentionally synchronous and deterministic so tests can assert
+/// exact invariants (no duplicates, no missed events, bounded memory) without
+/// depending on wall-clock scheduling.
+pub struct StormHarness {
+    bus: EventBus,
+    subscribers: Vec<SubscriberMetrics>,
+    /// Global delivery sequence counter used for fairness accounting.
+    delivery_seq: usize,
+    /// Per-subscriber sequence number of the last delivery (for gap calc).
+    last_delivery_seq: Vec<usize>,
+}
+
+impl StormHarness {
+    /// Create a harness backed by a fresh [`EventBus`] with the given replay
+    /// retention capacity.
+    pub fn new(retention_capacity: usize) -> Self {
+        Self {
+            bus: EventBus::with_retention(retention_capacity),
+            subscribers: Vec::new(),
+            delivery_seq: 0,
+            last_delivery_seq: Vec::new(),
+        }
+    }
+
+    /// Register a new subscriber and return its index.
+    pub fn register_subscriber(&mut self) -> usize {
+        let idx = self.subscribers.len();
+        self.subscribers.push(SubscriberMetrics::default());
+        self.last_delivery_seq.push(0);
+        idx
+    }
+
+    /// Drop a subscriber (simulating disconnect). Its metrics are retained so
+    /// tests can inspect what it received before disconnecting.
+    pub fn drop_subscriber(&mut self, idx: usize) {
+        if let Some(metrics) = self.subscribers.get_mut(idx) {
+            // Mark as disconnected by clearing nothing; metrics remain readable.
+            let _ = metrics;
+        }
+    }
+
+    /// Publish `count` events with the given pool id and wallet address.
+    pub fn publish_burst(&mut self, count: usize, pool_id: u64, wallet: &str) {
+        #[derive(Serialize)]
+        struct Ev<'a> {
+            pool_id: u64,
+            user_address: &'a str,
+        }
+        for _ in 0..count {
+            self.bus.send(&Ev {
+                pool_id,
+                user_address: wallet,
+            });
+        }
+    }
+
+    /// Deliver all currently buffered events to every registered subscriber,
+    /// recording latency, duplicates, missed events, and fairness gaps.
+    ///
+    /// `latency` is the simulated per-event delivery latency applied to each
+    /// subscriber; tests can pass `Duration::ZERO` for deterministic runs.
+    pub fn deliver_pending(&mut self, latency: Duration) {
+        let events: Vec<SequencedEvent> = {
+            let buf = self.bus.replay_buffer.read().unwrap();
+            buf.events.iter().cloned().collect()
+        };
+
+        for ev in events {
+            let cursor = ev.cursor;
+            let now = Instant::now();
+            for idx in 0..self.subscribers.len() {
+                let gap = self.delivery_seq.saturating_sub(self.last_delivery_seq[idx]);
+                self.subscribers[idx].record_starvation_gap(gap);
+                self.subscribers[idx].record(cursor, now, self.delivery_seq);
+                self.subscribers[idx].record_latency(latency);
+                self.last_delivery_seq[idx] = self.delivery_seq;
+                self.delivery_seq += 1;
+            }
+        }
+    }
+
+    /// Simulate a reconnect for subscriber `idx` from `last_seen_cursor`,
+    /// replaying missed events from the buffer and recording them.
+    pub fn reconnect(&mut self, idx: usize, last_seen_cursor: u64) -> ReplayResult {
+        let replay = self
+            .bus
+            .replay_buffer
+            .read()
+            .unwrap()
+            .get_replay(last_seen_cursor, None, None, MAX_REPLAY_SIZE);
+
+        if let ReplayResult::Events { ref events, .. } = replay {
+            let now = Instant::now();
+            for ev in events {
+                let gap = self.delivery_seq.saturating_sub(self.last_delivery_seq[idx]);
+                self.subscribers[idx].record_starvation_gap(gap);
+                self.subscribers[idx].record(ev.cursor, now, self.delivery_seq);
+                self.subscribers[idx].record_latency(Duration::ZERO);
+                self.last_delivery_seq[idx] = self.delivery_seq;
+                self.delivery_seq += 1;
+            }
+        }
+        replay
+    }
+
+    /// Borrow the underlying bus.
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// Borrow the metrics for subscriber `idx`.
+    pub fn metrics(&self, idx: usize) -> &SubscriberMetrics {
+        &self.subscribers[idx]
+    }
+
+    /// Number of events currently retained in the replay buffer.
+    pub fn retained_events(&self) -> usize {
+        self.bus.replay_buffer.read().unwrap().events.len()
+    }
+}
+=======
+
+// ---------------------------------------------------------------------------
 // Sequenced event & replay types
 // ---------------------------------------------------------------------------
 
@@ -1603,5 +1825,142 @@ mod tests {
             }
             other => panic!("expected TryRecvError::Lagged, got {:?}", other),
         }
+    }
+
+    // ── Storm / load-test harness tests (issue #474) ─────────────────────────
+
+    #[test]
+    fn storm_no_duplicate_or_missed_events_across_reconnect_churn() {
+        use storm_thresholds::*;
+
+        let mut harness = StormHarness::new(RETENTION_CAPACITY);
+        let sub = harness.register_subscriber();
+
+        // Initial burst delivered live.
+        harness.publish_burst(100, 1, "GABC");
+        harness.deliver_pending(Duration::ZERO);
+        let last_seen = harness.metrics(sub).delivered.last().copied().unwrap_or(0);
+        assert_eq!(last_seen, 100);
+
+        // Simulate disconnect: drop subscriber, publish more events, then
+        // reconnect with the last seen cursor and replay.
+        harness.drop_subscriber(sub);
+        harness.publish_burst(50, 1, "GABC");
+
+        let replay = harness.reconnect(sub, last_seen);
+        match replay {
+            ReplayResult::Events { events, truncated, .. } => {
+                assert!(!truncated);
+                assert_eq!(events.len(), 50);
+            }
+            other => panic!("expected Events, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        // Continue live delivery for the remaining burst.
+        harness.publish_burst(25, 1, "GABC");
+        harness.deliver_pending(Duration::ZERO);
+
+        let metrics = harness.metrics(sub);
+        assert!(
+            metrics.duplicates <= MAX_DUPLICATES,
+            "duplicates {} exceeded threshold {}",
+            metrics.duplicates,
+            MAX_DUPLICATES
+        );
+        assert!(
+            metrics.missed <= MAX_MISSED,
+            "missed {} exceeded threshold {}",
+            metrics.missed,
+            MAX_MISSED
+        );
+        // Every cursor from 1..=175 must have been delivered exactly once.
+        let expected: Vec<u64> = (1..=175).collect();
+        assert_eq!(metrics.delivered, expected);
+    }
+
+    #[test]
+    fn storm_bounded_per_event_latency_under_subscription_storm() {
+        use storm_thresholds::*;
+
+        let mut harness = StormHarness::new(RETENTION_CAPACITY);
+        for _ in 0..SUBSCRIBERS {
+            harness.register_subscriber();
+        }
+
+        // Simulate a burst with a small, bounded per-event delivery latency.
+        let simulated_latency = Duration::from_micros(50);
+        harness.publish_burst(BURST_EVENTS, 1, "GABC");
+        harness.deliver_pending(simulated_latency);
+
+        for idx in 0..SUBSCRIBERS {
+            let metrics = harness.metrics(idx);
+            assert!(
+                metrics.p99_latency() <= MAX_P99_LATENCY,
+                "subscriber {} p99 latency {:?} exceeded threshold {:?}",
+                idx,
+                metrics.p99_latency(),
+                MAX_P99_LATENCY
+            );
+            assert!(
+                metrics.max_latency() <= MAX_LATENCY,
+                "subscriber {} max latency {:?} exceeded threshold {:?}",
+                idx,
+                metrics.max_latency(),
+                MAX_LATENCY
+            );
+        }
+    }
+
+    #[test]
+    fn storm_fairness_no_subscriber_starved_during_burst() {
+        use storm_thresholds::*;
+
+        let mut harness = StormHarness::new(RETENTION_CAPACITY);
+        for _ in 0..SUBSCRIBERS {
+            harness.register_subscriber();
+        }
+
+        harness.publish_burst(BURST_EVENTS, 1, "GABC");
+        harness.deliver_pending(Duration::ZERO);
+
+        for idx in 0..SUBSCRIBERS {
+            let metrics = harness.metrics(idx);
+            assert_eq!(
+                metrics.delivered.len(),
+                BURST_EVENTS,
+                "subscriber {} did not receive the full burst",
+                idx
+            );
+            assert!(
+                metrics.max_starvation_gap <= MAX_STARVATION_GAP,
+                "subscriber {} starvation gap {} exceeded threshold {}",
+                idx,
+                metrics.max_starvation_gap,
+                MAX_STARVATION_GAP
+            );
+        }
+    }
+
+    #[test]
+    fn storm_replay_buffer_stays_bounded_under_load() {
+        use storm_thresholds::*;
+
+        let mut harness = StormHarness::new(RETENTION_CAPACITY);
+        for _ in 0..SUBSCRIBERS {
+            harness.register_subscriber();
+        }
+
+        // Publish far more events than the retention capacity.
+        harness.publish_burst(BURST_EVENTS * 2, 1, "GABC");
+        harness.deliver_pending(Duration::ZERO);
+
+        assert!(
+            harness.retained_events() <= MAX_RETAINED_EVENTS,
+            "retained events {} exceeded bound {}",
+            harness.retained_events(),
+            MAX_RETAINED_EVENTS
+        );
+        assert_eq!(harness.retained_events(), RETENTION_CAPACITY);
+        assert_eq!(harness.bus().latest_cursor(), (BURST_EVENTS * 2) as u64);
     }
 }

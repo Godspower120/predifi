@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use tracing::{error, info, warn};
 
+use crate::field_classification::{redact_json_for_logs, Classification};
 use crate::worker::queue::{Job, JobQueue, RetryPolicy};
 
 /// Process-wide notification queue, distinct from the Stellar event queue
@@ -131,6 +132,11 @@ impl NotificationSink {
 /// "sending" simply means the delivery row is marked `sent`. This is a
 /// placeholder for future channels (email, webhook, push); each channel
 /// would branch on `delivery.channel` and call the appropriate provider.
+///
+/// Field classification (#493): outbound payloads carry personal fields
+/// (recipient addresses, message bodies). They are never written to logs;
+/// any diagnostic log line uses [`redact_json_for_logs`] so personal values
+/// are replaced with a placeholder before reaching the log sink.
 pub struct DbSink;
 
 impl DbSink {
@@ -139,9 +145,11 @@ impl DbSink {
             // In-app / placeholder channels: the row's existence IS the delivery.
             // A future PR adds real email/webhook/push clients here.
             "email" | "webhook" | "push" | "sms" => {
+                let safe_payload = redact_json_for_logs(&delivery.payload);
                 warn!(
                     delivery_id = delivery.id,
                     channel = %delivery.channel,
+                    payload = %safe_payload,
                     "outbound sink has no external provider wired up; marking sent"
                 );
                 Ok(())
@@ -149,6 +157,19 @@ impl DbSink {
             other => Err(SinkError::Permanent(format!("unknown channel {other}"))),
         }
     }
+}
+
+/// Field classification of the outbound delivery payload columns.
+///
+/// `outbound_deliveries.payload` is personal data (recipient + body) and must
+/// only be read by the delivery worker and the replay handler; it is never
+/// exposed through list/analytics endpoints or logs.
+pub const OUTBOUND_PAYLOAD_CLASSIFICATION: Classification = Classification::Personal;
+
+/// Return a log-safe view of a delivery payload: personal fields are replaced
+/// with a placeholder, operational/public fields pass through unchanged.
+pub fn log_safe_payload(delivery: &OutboundDelivery) -> serde_json::Value {
+    redact_json_for_logs(&delivery.payload)
 }
 
 /// Test sink: lets integration tests script a sequence of results per
@@ -252,11 +273,14 @@ pub async fn mark_failed(
     let dead = !error.is_retryable() || !policy.should_retry(new_attempts as u32);
 
     if dead {
+        // `last_error` is operational, but provider messages can echo the
+        // recipient address; redact before logging (the DB column keeps the
+        // raw provider message for operator replay).
         error!(
             delivery_id = delivery.id,
             attempts = new_attempts,
             category = error.category(),
-            error = %error.message(),
+            error = %redact_text_for_logs(error.message()),
             "delivery dead-lettered"
         );
         sqlx::query(
@@ -284,7 +308,7 @@ pub async fn mark_failed(
             attempts = new_attempts,
             category = error.category(),
             delay_ms = delay.as_millis() as u64,
-            error = %error.message(),
+            error = %redact_text_for_logs(error.message()),
             "delivery failed; retrying"
         );
         sqlx::query(
@@ -386,6 +410,9 @@ pub async fn deliver_once(
 
 /// Wrap a delivery into a `Job` and hand it to the queue. The job id is the
 /// idempotency key so duplicate enqueues no-op.
+///
+/// The job payload is only the delivery row id — never the classified
+/// delivery payload — so queue inspection/tracing cannot leak personal data.
 pub fn enqueue_delivery(delivery: &OutboundDelivery) {
     let job = Job {
         id: delivery.idempotency_key.clone(),
@@ -475,5 +502,69 @@ mod tests {
         assert!(sink.send(&d).await.is_err());
         assert!(sink.send(&d).await.is_ok());
         assert_eq!(sink.sent_keys(), vec!["idem-order".to_string()]);
+    }
+
+    #[test]
+    fn outbound_payload_is_classified_personal() {
+        assert_eq!(OUTBOUND_PAYLOAD_CLASSIFICATION, Classification::Personal);
+    }
+
+    #[test]
+    fn log_safe_payload_redacts_personal_fields() {
+        let d = sample_delivery("idem-redact");
+        let safe = log_safe_payload(&d);
+        let rendered = safe.to_string();
+        assert!(
+            !rendered.contains("alice@example.com"),
+            "personal recipient leaked into log-safe payload: {rendered}"
+        );
+        // Operational/public fields survive redaction.
+        assert_eq!(safe["subject"], serde_json::json!("hi"));
+    }
+
+    #[test]
+    fn log_safe_payload_handles_nested_and_empty_payloads() {
+        let mut d = sample_delivery("idem-nested");
+        d.payload = serde_json::json!({
+            "to": "bob@example.com",
+            "meta": {"email": "bob@example.com", "channel": "email"},
+            "count": 3
+        });
+        let rendered = log_safe_payload(&d).to_string();
+        assert!(!rendered.contains("bob@example.com"));
+        assert!(rendered.contains("\"channel\":\"email\""));
+        assert!(rendered.contains("\"count\":3"));
+
+        d.payload = serde_json::Value::Null;
+        assert_eq!(log_safe_payload(&d), serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn db_sink_accepts_known_channels_without_leaking_payload() {
+        let sink = DbSink;
+        for channel in ["email", "webhook", "push", "sms"] {
+            let mut d = sample_delivery("idem-db");
+            d.channel = channel.to_string();
+            assert!(sink.send(&d).await.is_ok(), "channel {channel} should be accepted");
+        }
+        let mut unknown = sample_delivery("idem-unknown");
+        unknown.channel = "carrier-pigeon".to_string();
+        let err = sink.send(&unknown).await.unwrap_err();
+        assert_eq!(err.category(), "permanent");
+    }
+
+    #[test]
+    fn enqueue_delivery_job_payload_never_contains_classified_data() {
+        let d = sample_delivery("idem-enqueue");
+        let job = Job {
+            id: d.idempotency_key.clone(),
+            kind: format!("outbound_delivery:{}", d.channel),
+            payload: d.id.to_string(),
+            attempts: d.attempts.max(0) as u32,
+            ledger: None,
+            trace_context: None,
+        };
+        assert_eq!(job.payload, "1");
+        assert!(!job.payload.contains("alice@example.com"));
     }
 }

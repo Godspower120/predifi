@@ -755,6 +755,465 @@ pub const DEFAULT_CORS_ORIGINS: &[&str] = &[
     "https://predifi.app",
 ];
 
+// ── Workload identity secret retrieval (issue #492) ──────────────────────────
+/// Environment variable selecting the secret provider mode.
+///
+/// Accepted values (case-insensitive): `workload_identity`, `local`.
+/// Defaults to `local` outside production and `workload_identity` in
+/// production, so production deployments never silently fall back to
+/// long-lived environment secrets.
+const SECRET_PROVIDER_ENV: &str = "PREDIFI_SECRET_PROVIDER";
+/// Environment variable holding the workload identity token file path
+/// (e.g. a projected Kubernetes service-account token or a cloud metadata
+/// token file). Read only when the provider is `workload_identity`.
+const WORKLOAD_IDENTITY_TOKEN_FILE_ENV: &str = "PREDIFI_WORKLOAD_IDENTITY_TOKEN_FILE";
+/// Environment variable holding the workload identity audience used when
+/// exchanging the identity token for short-lived credentials.
+const WORKLOAD_IDENTITY_AUDIENCE_ENV: &str = "PREDIFI_WORKLOAD_IDENTITY_AUDIENCE";
+/// Environment variable holding the secret-manager endpoint used to exchange
+/// the workload identity token for short-lived credentials.
+const WORKLOAD_IDENTITY_ENDPOINT_ENV: &str = "PREDIFI_WORKLOAD_IDENTITY_ENDPOINT";
+/// Environment variable holding the maximum age, in seconds, of a retrieved
+/// short-lived credential before it must be refreshed (default `300`).
+const WORKLOAD_IDENTITY_MAX_TTL_ENV: &str = "PREDIFI_WORKLOAD_IDENTITY_MAX_TTL_SECS";
+/// Environment variable holding the refresh skew, in seconds, before expiry at
+/// which a credential is proactively rotated (default `60`).
+const WORKLOAD_IDENTITY_REFRESH_SKEW_ENV: &str = "PREDIFI_WORKLOAD_IDENTITY_REFRESH_SKEW_SECS";
+/// Default maximum lifetime of a retrieved short-lived credential (5 minutes).
+const DEFAULT_WORKLOAD_IDENTITY_MAX_TTL_SECS: u64 = 300;
+/// Default proactive refresh skew before credential expiry (60 seconds).
+const DEFAULT_WORKLOAD_IDENTITY_REFRESH_SKEW_SECS: u64 = 60;
+/// Minimum acceptable lifetime for a retrieved credential (30 seconds).
+const MIN_WORKLOAD_IDENTITY_MAX_TTL_SECS: u64 = 30;
+/// Maximum acceptable lifetime for a retrieved credential (1 hour).
+const MAX_WORKLOAD_IDENTITY_MAX_TTL_SECS: u64 = 3_600;
+
+/// How the backend obtains runtime secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretProviderMode {
+    /// Retrieve short-lived credentials by exchanging a workload identity
+    /// token with the secret manager. Required in production.
+    WorkloadIdentity,
+    /// Read long-lived secrets from the process environment. Only permitted
+    /// outside production for local development and tests.
+    Local,
+}
+
+impl SecretProviderMode {
+    /// Parse a provider mode from its string representation.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "workload_identity" | "workload-identity" | "workloadidentity" => {
+                Some(Self::WorkloadIdentity)
+            }
+            "local" | "env" | "environment" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    /// Stable machine-readable name for the mode.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WorkloadIdentity => "workload_identity",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Configuration for workload-identity secret retrieval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadIdentityConfig {
+    /// Selected provider mode.
+    pub mode: SecretProviderMode,
+    /// Path to the workload identity token file (projected service-account
+    /// token or cloud metadata token file).
+    pub token_file: Option<String>,
+    /// Audience the identity token is exchanged for.
+    pub audience: Option<String>,
+    /// Secret-manager endpoint used for the token exchange.
+    pub endpoint: Option<String>,
+    /// Maximum lifetime, in seconds, of a retrieved credential.
+    pub max_ttl_secs: u64,
+    /// Proactive refresh skew, in seconds, before expiry.
+    pub refresh_skew_secs: u64,
+}
+
+impl Default for WorkloadIdentityConfig {
+    fn default() -> Self {
+        Self {
+            mode: SecretProviderMode::Local,
+            token_file: None,
+            audience: None,
+            endpoint: None,
+            max_ttl_secs: DEFAULT_WORKLOAD_IDENTITY_MAX_TTL_SECS,
+            refresh_skew_secs: DEFAULT_WORKLOAD_IDENTITY_REFRESH_SKEW_SECS,
+        }
+    }
+}
+
+impl WorkloadIdentityConfig {
+    /// `true` when the provider is configured to use workload identity.
+    pub fn is_workload_identity(&self) -> bool {
+        self.mode == SecretProviderMode::WorkloadIdentity
+    }
+
+    /// Validate the workload-identity configuration.
+    ///
+    /// In `workload_identity` mode the token file, audience and endpoint are
+    /// all required: without them the backend cannot obtain short-lived
+    /// credentials and must fail closed rather than fall back to long-lived
+    /// environment secrets.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_ttl_secs < MIN_WORKLOAD_IDENTITY_MAX_TTL_SECS
+            || self.max_ttl_secs > MAX_WORKLOAD_IDENTITY_MAX_TTL_SECS
+        {
+            return Err(ConfigError::InvalidValue {
+                key: WORKLOAD_IDENTITY_MAX_TTL_ENV,
+                reason: format!(
+                    "must be between {MIN_WORKLOAD_IDENTITY_MAX_TTL_SECS} and {MAX_WORKLOAD_IDENTITY_MAX_TTL_SECS} seconds"
+                ),
+            });
+        }
+        if self.refresh_skew_secs >= self.max_ttl_secs {
+            return Err(ConfigError::InvalidValue {
+                key: WORKLOAD_IDENTITY_REFRESH_SKEW_ENV,
+                reason: String::from("must be smaller than the maximum credential lifetime"),
+            });
+        }
+        if self.mode == SecretProviderMode::WorkloadIdentity {
+            if self
+                .token_file
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(ConfigError::InvalidValue {
+                    key: WORKLOAD_IDENTITY_TOKEN_FILE_ENV,
+                    reason: String::from("required when the secret provider is workload_identity"),
+                });
+            }
+            if self
+                .audience
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(ConfigError::InvalidValue {
+                    key: WORKLOAD_IDENTITY_AUDIENCE_ENV,
+                    reason: String::from("required when the secret provider is workload_identity"),
+                });
+            }
+            if self
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(ConfigError::InvalidValue {
+                    key: WORKLOAD_IDENTITY_ENDPOINT_ENV,
+                    reason: String::from("required when the secret provider is workload_identity"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A short-lived credential retrieved through workload identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortLivedCredential {
+    /// Secret value. Never logged or rendered.
+    pub value: String,
+    /// Unix timestamp (seconds) at which the credential expires.
+    pub expires_at_unix_secs: u64,
+}
+
+impl ShortLivedCredential {
+    /// `true` when the credential is expired at `now_unix_secs`.
+    pub fn is_expired(&self, now_unix_secs: u64) -> bool {
+        now_unix_secs >= self.expires_at_unix_secs
+    }
+
+    /// `true` when the credential should be proactively rotated at
+    /// `now_unix_secs` given the configured refresh skew.
+    pub fn needs_refresh(&self, now_unix_secs: u64, refresh_skew_secs: u64) -> bool {
+        now_unix_secs.saturating_add(refresh_skew_secs) >= self.expires_at_unix_secs
+    }
+}
+
+/// Errors produced while retrieving short-lived credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretRetrievalError {
+    /// The workload identity token could not be read.
+    TokenUnavailable(String),
+    /// The token exchange with the secret manager failed.
+    ExchangeFailed(String),
+    /// The secret manager returned a malformed or empty credential.
+    MalformedResponse(String),
+    /// The provider is not configured for workload identity retrieval.
+    NotConfigured(String),
+}
+
+impl fmt::Display for SecretRetrievalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TokenUnavailable(reason) => {
+                write!(f, "workload identity token unavailable: {reason}")
+            }
+            Self::ExchangeFailed(reason) => {
+                write!(f, "workload identity token exchange failed: {reason}")
+            }
+            Self::MalformedResponse(reason) => {
+                write!(f, "secret manager returned malformed response: {reason}")
+            }
+            Self::NotConfigured(reason) => {
+                write!(f, "secret provider not configured: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SecretRetrievalError {}
+
+/// Abstraction over the mechanism used to obtain runtime secrets.
+///
+/// Implementations exchange a workload identity token for short-lived
+/// credentials. Callers must treat any retrieval error as fatal (fail closed)
+/// rather than falling back to long-lived environment secrets.
+pub trait SecretProvider: Send + Sync {
+    /// Retrieve a fresh short-lived credential for `secret_name`.
+    fn retrieve(&self, secret_name: &str) -> Result<ShortLivedCredential, SecretRetrievalError>;
+}
+
+/// Workload-identity secret provider.
+///
+/// Reads the projected identity token from `token_file` and exchanges it with
+/// the configured secret-manager endpoint for a short-lived credential. The
+/// exchange is performed through an injectable [`TokenExchanger`] so the
+/// provider can be exercised in tests without network access.
+pub struct WorkloadIdentitySecretProvider<E: TokenExchanger> {
+    config: WorkloadIdentityConfig,
+    exchanger: E,
+}
+
+impl<E: TokenExchanger> WorkloadIdentitySecretProvider<E> {
+    /// Build a provider from a validated configuration and token exchanger.
+    pub fn new(config: WorkloadIdentityConfig, exchanger: E) -> Self {
+        Self { config, exchanger }
+    }
+
+    /// Read the workload identity token from the configured token file.
+    fn read_identity_token(&self) -> Result<String, SecretRetrievalError> {
+        let path = self
+            .config
+            .token_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                SecretRetrievalError::NotConfigured(String::from(
+                    "workload identity token file is not configured",
+                ))
+            })?;
+        let token = std::fs::read_to_string(path).map_err(|err| {
+            SecretRetrievalError::TokenUnavailable(format!("could not read '{path}': {err}"))
+        })?;
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return Err(SecretRetrievalError::TokenUnavailable(format!(
+                "'{path}' is empty"
+            )));
+        }
+        Ok(token)
+    }
+}
+
+impl<E: TokenExchanger> SecretProvider for WorkloadIdentitySecretProvider<E> {
+    fn retrieve(&self, secret_name: &str) -> Result<ShortLivedCredential, SecretRetrievalError> {
+        if !self.config.is_workload_identity() {
+            return Err(SecretRetrievalError::NotConfigured(String::from(
+                "secret provider mode is not workload_identity",
+            )));
+        }
+        let token = self.read_identity_token()?;
+        let audience = self
+            .config
+            .audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| {
+                SecretRetrievalError::NotConfigured(String::from(
+                    "workload identity audience is not configured",
+                ))
+            })?;
+        let endpoint = self
+            .config
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| {
+                SecretRetrievalError::NotConfigured(String::from(
+                    "workload identity endpoint is not configured",
+                ))
+            })?;
+        let credential = self
+            .exchanger
+            .exchange(endpoint, audience, &token, secret_name)?;
+        if credential.value.trim().is_empty() {
+            return Err(SecretRetrievalError::MalformedResponse(String::from(
+                "credential value is empty",
+            )));
+        }
+        Ok(credential)
+    }
+}
+
+/// Exchanges a workload identity token for a short-lived credential.
+///
+/// This is the network boundary of the workload-identity provider; keeping it
+/// behind a trait lets tests inject deterministic responses and lets the
+/// production implementation be swapped per cloud/secret-manager.
+pub trait TokenExchanger: Send + Sync {
+    /// Exchange `token` for a short-lived credential for `secret_name`.
+    fn exchange(
+        &self,
+        endpoint: &str,
+        audience: &str,
+        token: &str,
+        secret_name: &str,
+    ) -> Result<ShortLivedCredential, SecretRetrievalError>;
+}
+
+/// Local-development secret provider.
+///
+/// Reads secrets from the process environment. Only permitted outside
+/// production; in production the configuration rejects this mode so the
+/// backend fails closed instead of relying on long-lived deployment secrets.
+pub struct LocalEnvSecretProvider {
+    vars: HashMap<String, String>,
+}
+
+impl LocalEnvSecretProvider {
+    /// Build a provider backed by the supplied environment map.
+    pub fn from_map(vars: HashMap<String, String>) -> Self {
+        Self { vars }
+    }
+
+    /// Build a provider backed by the process environment.
+    pub fn from_env() -> Self {
+        Self {
+            vars: env::vars().collect(),
+        }
+    }
+}
+
+impl SecretProvider for LocalEnvSecretProvider {
+    fn retrieve(&self, secret_name: &str) -> Result<ShortLivedCredential, SecretRetrievalError> {
+        let value = self
+            .vars
+            .get(secret_name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                SecretRetrievalError::NotConfigured(format!(
+                    "local secret '{secret_name}' is not set"
+                ))
+            })?;
+        // Local secrets have no expiry; report a far-future expiry so callers
+        // that check `is_expired` do not spuriously refresh.
+        Ok(ShortLivedCredential {
+            value,
+            expires_at_unix_secs: u64::MAX,
+        })
+    }
+}
+
+/// A cached short-lived credential with rotation bookkeeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCredential {
+    /// The cached credential.
+    pub credential: ShortLivedCredential,
+    /// Unix timestamp (seconds) at which the credential was last retrieved.
+    pub retrieved_at_unix_secs: u64,
+}
+
+/// Cache that rotates short-lived credentials before they expire.
+///
+/// The cache is fail-closed: if a refresh fails, the error is returned to the
+/// caller rather than serving a stale or expired credential.
+pub struct RotatingSecretCache<P: SecretProvider> {
+    provider: P,
+    refresh_skew_secs: u64,
+    entries: std::sync::Mutex<HashMap<String, CachedCredential>>,
+}
+
+impl<P: SecretProvider> RotatingSecretCache<P> {
+    /// Build a rotating cache around `provider`.
+    pub fn new(provider: P, refresh_skew_secs: u64) -> Self {
+        Self {
+            provider,
+            refresh_skew_secs,
+            entries: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return a valid credential for `secret_name`, refreshing it when it is
+    /// missing, expired, or within the refresh skew of expiry.
+    ///
+    /// Any retrieval failure is propagated to the caller (fail closed); a
+    /// previously cached credential is never served past its expiry.
+    pub fn get(
+        &self,
+        secret_name: &str,
+        now_unix_secs: u64,
+    ) -> Result<ShortLivedCredential, SecretRetrievalError> {
+        {
+            let entries = self.entries.lock().map_err(|_| {
+                SecretRetrievalError::NotConfigured(String::from("secret cache lock poisoned"))
+            })?;
+            if let Some(cached) = entries.get(secret_name) {
+                if !cached
+                    .credential
+                    .needs_refresh(now_unix_secs, self.refresh_skew_secs)
+                {
+                    return Ok(cached.credential.clone());
+                }
+            }
+        }
+
+        let credential = self.provider.retrieve(secret_name)?;
+        if credential.is_expired(now_unix_secs) {
+            return Err(SecretRetrievalError::MalformedResponse(format!(
+                "retrieved credential for '{secret_name}' is already expired"
+            )));
+        }
+        let mut entries = self.entries.lock().map_err(|_| {
+            SecretRetrievalError::NotConfigured(String::from("secret cache lock poisoned"))
+        })?;
+        entries.insert(
+            secret_name.to_string(),
+            CachedCredential {
+                credential: credential.clone(),
+                retrieved_at_unix_secs: now_unix_secs,
+            },
+        );
+        Ok(credential)
+    }
+
+    /// Drop any cached credential for `secret_name`, forcing a refresh on the
+    /// next `get`.
+    pub fn invalidate(&self, secret_name: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(secret_name);
+        }
+    }
+}
+
 /// Map the configured Stellar RPC endpoint to its token-bound network name.
 pub fn stellar_network_for_rpc_url(url: &str) -> &'static str {
     let url = url.to_ascii_lowercase();
@@ -956,6 +1415,26 @@ pub struct Config {
     /// Maximum age (seconds) a manifest may have before it is considered
     /// stale. Read from `PREDIFI_CONTRACT_MANIFEST_MAX_AGE_SECS`.
     pub contract_manifest_max_age_secs: u64,
+
+    // ── Workload identity secret retrieval (issue #492) ──────────────────────
+    /// How runtime secrets are obtained. Defaults to `local` outside
+    /// production and `workload_identity` in production.
+    pub secret_provider: SecretProviderMode,
+    /// Path to the workload identity token file. Read from
+    /// `PREDIFI_WORKLOAD_IDENTITY_TOKEN_FILE`.
+    pub workload_identity_token_file: Option<String>,
+    /// Audience used when exchanging the workload identity token. Read from
+    /// `PREDIFI_WORKLOAD_IDENTITY_AUDIENCE`.
+    pub workload_identity_audience: Option<String>,
+    /// Secret-manager endpoint used for the token exchange. Read from
+    /// `PREDIFI_WORKLOAD_IDENTITY_ENDPOINT`.
+    pub workload_identity_endpoint: Option<String>,
+    /// Maximum lifetime (seconds) of a retrieved short-lived credential. Read
+    /// from `PREDIFI_WORKLOAD_IDENTITY_MAX_TTL_SECS`.
+    pub workload_identity_max_ttl_secs: u64,
+    /// Proactive refresh skew (seconds) before credential expiry. Read from
+    /// `PREDIFI_WORKLOAD_IDENTITY_REFRESH_SKEW_SECS`.
+    pub workload_identity_refresh_skew_secs: u64,
 
     // ── Database connection budget (issue #353) ──────────────────────────────
     /// PostgreSQL server-side connection limit (`max_connections`). Default

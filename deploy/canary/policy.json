@@ -26,5 +26,78 @@
     "allowed": true,
     "requireReason": true,
     "auditField": "overrideReason"
+  },
+  "releaseGates": {
+    "attestation": {
+      "enabled": true,
+      "requireSignature": true,
+      "requireSourceRevision": true,
+      "requireBuilderIdentity": true,
+      "requirePolicyEvaluation": true,
+      "rejectOnMissingProvenance": true,
+      "rejectOnMismatch": true,
+      "trustedBuilderIdentities": [
+        "https://github.com/actions/runner/.github/workflows/release.yml@refs/tags/*",
+        "https://github.com/actions/runner/.github/workflows/release.yml@refs/heads/main"
+      ],
+      "requiredProvenanceFields": [
+        "subject",
+        "subjectDigest",
+        "sourceRepository",
+        "sourceRevision",
+        "builderIdentity",
+        "buildType",
+        "invocationId",
+        "policyDigest"
+      ],
+      "allowedSourceRepositories": [
+        "https://github.com/example-org/example-repo"
+      ],
+      "allowedBuildTypes": [
+        "https://slsa.dev/provenance/v1"
+      ],
+      "policyDigestAlgorithm": "sha256",
+      "signatureAlgorithm": "sigstore-cosign",
+      "verificationTimeoutSeconds": 120,
+      "failureAction": "block"
+    },
+    "containerRuntime": {
+      "enabled": true,
+      "requireNonRootUser": true,
+      "allowedUsers": [
+        "10001"
+      ],
+      "requireReadOnlyRootFilesystem": true,
+      "dropAllCapabilities": true,
+      "allowedCapabilities": [],
+      "forbidPrivileged": true,
+      "forbidHostNetwork": true,
+      "forbidHostPid": true,
+      "forbidHostIpc": true,
+      "forbidDockerSocketMount": true,
+      "allowedWritablePaths": [
+        "/tmp",
+        "/var/tmp"
+      ],
+      "allowedExposedPorts": [
+        8080,
+        8443
+      ],
+      "requireBaseImageInventoryMatch": true,
+      "approvedBaseImages": [
+        {
+          "name": "gcr.io/distroless/static-debian12",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "maxAgeDays": 90
+        },
+        {
+          "name": "gcr.io/distroless/nodejs20-debian12",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "maxAgeDays": 90
+        }
+      ],
+      "forbidUnapprovedBaseImages": true,
+      "failureAction": "block"
+    }
   }
 }

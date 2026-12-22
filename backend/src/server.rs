@@ -585,7 +585,28 @@ where
         );
     }
 
-    let pool = crate::db::create_pool(&config)
+    // Resolve runtime secrets through the workload-identity provider before
+    // touching any dependency. Long-lived deployment secrets are no longer
+    // required: the provider exchanges the workload's identity for short-lived
+    // credentials. Startup fails closed when a required secret cannot be
+    // retrieved, so the process never serves traffic with missing credentials.
+    let resolved_secrets = match crate::workload_identity::resolve_runtime_secrets(&config).await {
+        Ok(secrets) => secrets,
+        Err(error) => {
+            error!(
+                error = %error,
+                "failed to retrieve runtime secrets via workload identity; refusing to start"
+            );
+            std::process::exit(1);
+        }
+    };
+    info!(
+        source = resolved_secrets.source(),
+        expires_in_secs = resolved_secrets.remaining_ttl_secs(),
+        "runtime secrets resolved via workload identity"
+    );
+
+    let pool = crate::db::create_pool_with_secrets(&config, &resolved_secrets)
         .await
         .unwrap_or_else(|error| {
             error!(error = %error, "failed to initialize PostgreSQL pool");
@@ -802,4 +823,83 @@ mod tests {
     // (`ContractIdentityConfig::verify`, `Config::verify_contract_identity`);
     // this module only wires that status into the `/contract-identity`
     // diagnostic route, so it has no duplicate coverage here.
+
+    // ── Workload-identity secret retrieval ───────────────────────────────────
+
+    #[tokio::test]
+    async fn startup_resolves_runtime_secrets_via_workload_identity() {
+        let mut cfg = Config::default_for_test();
+        cfg.workload_identity_enabled = true;
+        cfg.workload_identity_audience = Some("predifi-backend".to_string());
+
+        let provider = crate::workload_identity::FakeProvider::new()
+            .with_secret("database_url", "postgres://user@localhost/predifi")
+            .with_secret("redis_url", "redis://localhost:6379");
+
+        let secrets = crate::workload_identity::resolve_runtime_secrets_with(&cfg, &provider)
+            .await
+            .expect("secrets should resolve when the provider returns them");
+
+        assert_eq!(
+            secrets.get("database_url"),
+            Some("postgres://user@localhost/predifi")
+        );
+        assert_eq!(secrets.get("redis_url"), Some("redis://localhost:6379"));
+        assert!(secrets.remaining_ttl_secs() > 0);
+    }
+
+    #[tokio::test]
+    async fn startup_fails_closed_when_required_secret_is_missing() {
+        let mut cfg = Config::default_for_test();
+        cfg.workload_identity_enabled = true;
+        cfg.workload_identity_audience = Some("predifi-backend".to_string());
+
+        // Provider returns only one of the two required secrets.
+        let provider = crate::workload_identity::FakeProvider::new()
+            .with_secret("database_url", "postgres://user@localhost/predifi");
+
+        let error = crate::workload_identity::resolve_runtime_secrets_with(&cfg, &provider)
+            .await
+            .expect_err("missing required secret must fail closed");
+        assert!(
+            matches!(error, crate::workload_identity::SecretError::MissingRequired(ref name) if name == "redis_url"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_fails_closed_when_provider_is_unavailable() {
+        let mut cfg = Config::default_for_test();
+        cfg.workload_identity_enabled = true;
+        cfg.workload_identity_audience = Some("predifi-backend".to_string());
+
+        let provider = crate::workload_identity::FakeProvider::unavailable();
+
+        let error = crate::workload_identity::resolve_runtime_secrets_with(&cfg, &provider)
+            .await
+            .expect_err("provider outage must fail closed");
+        assert!(
+            matches!(error, crate::workload_identity::SecretError::ProviderUnavailable(_)),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_uses_local_env_fallback_when_workload_identity_disabled() {
+        let mut cfg = Config::default_for_test();
+        cfg.workload_identity_enabled = false;
+        cfg.database_url = "postgres://user@localhost/predifi".to_string();
+        cfg.redis_url = "redis://localhost:6379".to_string();
+
+        let provider = crate::workload_identity::FakeProvider::unavailable();
+
+        let secrets = crate::workload_identity::resolve_runtime_secrets_with(&cfg, &provider)
+            .await
+            .expect("local mode should fall back to configured environment values");
+        assert_eq!(secrets.source(), "environment");
+        assert_eq!(
+            secrets.get("database_url"),
+            Some("postgres://user@localhost/predifi")
+        );
+    }
 }

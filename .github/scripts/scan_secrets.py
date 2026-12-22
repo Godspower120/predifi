@@ -120,7 +120,65 @@ RULES: List[Rule] = [
             r"(?i)output\s+\"[^\"]*(?:secret|password|token|key|credential)[^\"]*\""
         ),
     ),
+    # Long-lived deployment secrets: static credentials must not be baked into
+    # deployment configuration. Runtime retrieval must use workload identity
+    # (short-lived, role-based tokens) instead.
+    Rule(
+        id="long-lived-deployment-secret",
+        description="Long-lived static secret in deployment configuration",
+        pattern=re.compile(
+            r"(?i)(?:deploy(?:ment)?|runtime|container|helm|k8s|kubernetes|ecs|lambda)"
+            r"[^\n]{0,80}(?:secret|password|token|api[_-]?key|credential)"
+            r"\s*[:=]\s*[\"']?[A-Za-z0-9/\+_\-]{16,}"
+        ),
+    ),
+    Rule(
+        id="static-credential-env",
+        description="Static credential assigned via environment variable",
+        pattern=re.compile(
+            r"(?i)\b(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AZURE_CLIENT_SECRET|"
+            r"GOOGLE_APPLICATION_CREDENTIALS_JSON|DATABASE_PASSWORD|DB_PASSWORD|"
+            r"API_SECRET|SERVICE_ACCOUNT_KEY)\b\s*[:=]\s*[\"']?[A-Za-z0-9/\+_\-]{8,}"
+        ),
+    ),
+    Rule(
+        id="secret-in-runtime-config",
+        description="Secret material embedded in runtime configuration",
+        pattern=re.compile(
+            r"(?i)(?:env|environment|config|configmap|secret_ref|secret_value)"
+            r"[^\n]{0,60}(?:secret|password|token|api[_-]?key|credential)"
+            r"\s*[:=]\s*[\"'][^\"']{8,}[\"']"
+        ),
+    ),
+    Rule(
+        id="secret-in-terraform-variable-default",
+        description="Secret default value in Terraform variable",
+        pattern=re.compile(
+            r"(?i)variable\s+\"[^\"]*(?:secret|password|token|key|credential)[^\"]*\""
+            r"[^\n]{0,120}default\s*=\s*\"[^\"]{8,}\""
+        ),
+    ),
 ]
+
+
+# Patterns that indicate workload-identity-compliant secret retrieval. These
+# are used by the self-test to confirm compliant configurations are not
+# flagged, and to document the supported retrieval mechanisms.
+WORKLOAD_IDENTITY_PATTERNS = (
+    "workload_identity",
+    "WorkloadIdentity",
+    "oidc",
+    "OIDC",
+    "assume_role_with_web_identity",
+    "get_secret_value",
+    "secretsmanager",
+    "SecretManager",
+    "keyvault",
+    "KeyVault",
+    "iam.serviceAccount",
+    "serviceAccountToken",
+)
+=======
 
 
 # Paths that are known to contain non-secret fixtures (for example the
@@ -239,6 +297,41 @@ def self_test() -> int:
     if not scan_line('output "db_password" { value = x }', set(), True, "main.tf"):
         print("self-test failed: terraform-output rule did not fire", file=sys.stderr)
         return 1
+    # Long-lived deployment secrets and runtime config secrets must be flagged.
+    if not scan_line(
+        'deployment_secret = "abcdefghijklmnop1234"', set(), True, "deploy.yaml"
+    ):
+        print("self-test failed: long-lived deployment secret rule did not fire", file=sys.stderr)
+        return 1
+    if not scan_line(
+        'AWS_SECRET_ACCESS_KEY=abcdefghijklmnop', set(), True, "deploy.sh"
+    ):
+        print("self-test failed: static credential env rule did not fire", file=sys.stderr)
+        return 1
+    if not scan_line(
+        'env: { DB_PASSWORD: "supersecretvalue" }', set(), True, "config.yaml"
+    ):
+        print("self-test failed: runtime config secret rule did not fire", file=sys.stderr)
+        return 1
+    if not scan_line(
+        'variable "db_password" { default = "supersecretvalue" }', set(), True, "main.tf"
+    ):
+        print("self-test failed: terraform variable default rule did not fire", file=sys.stderr)
+        return 1
+    # Workload-identity-compliant retrieval must NOT be flagged.
+    compliant_lines = (
+        'role_arn = "arn:aws:iam::123456789012:role/app" # workload_identity',
+        'token = get_secret_value(secret_id="app/db")',
+        'serviceAccountToken: { audience: "sts" }',
+        'credentials: workload_identity',
+    )
+    for line in compliant_lines:
+        if scan_line(line, set(), True, "deploy.yaml"):
+            print(
+                f"self-test failed: compliant line flagged: {line}",
+                file=sys.stderr,
+            )
+            return 1
     print("self-test passed")
     return 0
 

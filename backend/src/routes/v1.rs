@@ -7619,3 +7619,59 @@ mod data_ownership_contract_tests {
         ));
     }
 }
+
+/// Field classification contract tests (#493).
+///
+/// Personal fields (wallet addresses, watchlist ownership, creator profile
+/// contact details) must be excluded or redacted from API responses unless
+/// the caller is explicitly permitted to see them. Operational and public
+/// fields keep their existing response contracts.
+#[cfg(test)]
+mod field_classification_tests {
+    use super::*;
+    use crate::data_classification::{Classification, FieldPolicy};
+
+    /// Personal fields are never emitted to anonymous callers.
+    #[test]
+    fn personal_fields_are_redacted_for_anonymous_callers() {
+        let policy = FieldPolicy::for_anonymous();
+        assert_eq!(
+            policy.classification_of("owner_address"),
+            Some(Classification::Personal)
+        );
+        assert!(policy.may_expose("owner_address").is_none());
+        assert!(policy.may_expose("pool_id").is_some());
+    }
+
+    /// The public watchlist response must not leak the owner address.
+    #[test]
+    fn public_watchlist_response_omits_owner_address() {
+        let value = serde_json::json!({
+            "slug": "abc123",
+            "name": "My list",
+            "markets": [1, 2, 3],
+        });
+        let redacted = crate::data_classification::redact_personal_fields(value, &FieldPolicy::for_anonymous());
+        assert!(redacted.get("owner_address").is_none());
+        assert_eq!(redacted["markets"], serde_json::json!([1, 2, 3]));
+    }
+
+    /// Operational fields (pool status, totals) survive redaction unchanged.
+    #[test]
+    fn operational_fields_are_preserved() {
+        let value = serde_json::json!({
+            "pool_id": 7,
+            "status": "active",
+            "total_stake": 1000,
+        });
+        let redacted = crate::data_classification::redact_personal_fields(value, &FieldPolicy::for_anonymous());
+        assert_eq!(redacted, value);
+    }
+
+    /// A caller authenticated as the owner may see their own personal fields.
+    #[test]
+    fn owner_may_see_own_personal_fields() {
+        let policy = FieldPolicy::for_owner("GOWNER");
+        assert!(policy.may_expose("owner_address").is_some());
+    }
+}

@@ -19,6 +19,26 @@ import type {
 export type { ContractIdentityDiagnostic };
 
 /**
+ * Provenance attestation for a deployment artifact (issue #490).
+ *
+ * A deployment may only be promoted when the artifact's signature, source
+ * revision, builder identity, and policy all match the pinned manifest.
+ * Every field is required; a missing attestation blocks promotion.
+ */
+export interface DeploymentAttestation {
+  /** Signature over the artifact digest, e.g. `sha256-<hex>` or a sigstore bundle ref. */
+  signature: string;
+  /** Source revision (commit SHA) the artifact was built from. */
+  sourceRevision: string;
+  /** Identity of the builder that produced the artifact (e.g. CI workflow ref). */
+  builderIdentity: string;
+  /** Policy identifier the artifact was evaluated against. */
+  policy: string;
+  /** Digest of the artifact that was signed. */
+  artifactDigest: string;
+}
+
+/**
  * Reference to the versioned client release manifest that this deployment
  * was built against.  The release manifest is published per package version
  * and retained historically so deployments remain reproducible.
@@ -43,6 +63,8 @@ export interface DeploymentManifest {
   deployedAt: string;
   /** Optional reference to the versioned client release manifest. */
   release?: ReleaseManifestReference;
+  /** Optional provenance attestation; required when attestation enforcement is on. */
+  attestation?: DeploymentAttestation;
 }
 
 /** URL of the pinned manifest; override per environment. */
@@ -70,6 +92,20 @@ function isReleaseManifestReference(
   );
 }
 
+function isDeploymentAttestation(
+  value: unknown,
+): value is DeploymentAttestation {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    isNonEmptyString(v.signature) &&
+    isNonEmptyString(v.sourceRevision) &&
+    isNonEmptyString(v.builderIdentity) &&
+    isNonEmptyString(v.policy) &&
+    isNonEmptyString(v.artifactDigest)
+  );
+}
+
 function isManifest(value: unknown): value is DeploymentManifest {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
@@ -78,8 +114,93 @@ function isManifest(value: unknown): value is DeploymentManifest {
     isNonEmptyString(v.network) &&
     isNonEmptyString(v.contractId) &&
     typeof v.deployedAt === "string" &&
-    (v.release === undefined || isReleaseManifestReference(v.release))
+    (v.release === undefined || isReleaseManifestReference(v.release)) &&
+    (v.attestation === undefined || isDeploymentAttestation(v.attestation))
   );
+}
+
+/**
+ * Expected provenance values supplied by the deployment environment.  When a
+ * value is configured it must match the manifest attestation exactly.
+ */
+export interface ExpectedProvenance {
+  sourceRevision?: string | null;
+  builderIdentity?: string | null;
+  policy?: string | null;
+  artifactDigest?: string | null;
+}
+
+function readExpectedProvenance(): ExpectedProvenance {
+  return {
+    sourceRevision: process.env.NEXT_PUBLIC_SOURCE_REVISION ?? null,
+    builderIdentity: process.env.NEXT_PUBLIC_BUILDER_IDENTITY ?? null,
+    policy: process.env.NEXT_PUBLIC_ATTESTATION_POLICY ?? null,
+    artifactDigest: process.env.NEXT_PUBLIC_ARTIFACT_DIGEST ?? null,
+  };
+}
+
+/**
+ * Verify the manifest's provenance attestation against the expected values.
+ *
+ * Returns `null` when the attestation is present and matches.  Returns a
+ * diagnostic when the attestation is missing, malformed, or mismatched.
+ * Exported for focused unit testing.
+ */
+export function verifyAttestation(
+  attestation: DeploymentAttestation | undefined,
+  expected: ExpectedProvenance = readExpectedProvenance(),
+): ContractIdentityDiagnostic | null {
+  if (!attestation) {
+    return manifestDiagnostic(
+      "UNAVAILABLE",
+      "The deployment manifest has no provenance attestation. Promotion is blocked until a signed attestation is published.",
+    );
+  }
+
+  if (!isDeploymentAttestation(attestation)) {
+    return manifestDiagnostic(
+      "UNAVAILABLE",
+      "The deployment manifest attestation is malformed (missing signature, source revision, builder identity, policy, or artifact digest). Promotion is blocked.",
+    );
+  }
+
+  const checks: Array<{
+    label: string;
+    expected: string | null | undefined;
+    actual: string;
+  }> = [
+    {
+      label: "source revision",
+      expected: expected.sourceRevision,
+      actual: attestation.sourceRevision,
+    },
+    {
+      label: "builder identity",
+      expected: expected.builderIdentity,
+      actual: attestation.builderIdentity,
+    },
+    {
+      label: "attestation policy",
+      expected: expected.policy,
+      actual: attestation.policy,
+    },
+    {
+      label: "artifact digest",
+      expected: expected.artifactDigest,
+      actual: attestation.artifactDigest,
+    },
+  ];
+
+  for (const check of checks) {
+    if (check.expected?.trim() && check.expected.trim() !== check.actual.trim()) {
+      return manifestDiagnostic(
+        "MISMATCH",
+        `The deployment manifest ${check.label} (${check.actual}) does not match the expected value (${check.expected}). Promotion is blocked.`,
+      );
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -276,6 +397,19 @@ export async function verifyContractIdentity(): Promise<ContractIdentityDiagnost
         actualNetwork: configuredNetwork,
       },
     );
+  }
+
+  // Provenance attestation checks (issue #490).  Promotion is blocked when
+  // the attestation is missing, malformed, or mismatched.
+  const attestationFailure = verifyAttestation(manifest.attestation);
+  if (attestationFailure) {
+    return {
+      ...attestationFailure,
+      expectedContractId: manifest.contractId,
+      actualContractId: configuredContractId,
+      expectedNetwork: manifest.network,
+      actualNetwork: configuredNetwork,
+    };
   }
 
   // Release manifest reference checks (package version, contract range,

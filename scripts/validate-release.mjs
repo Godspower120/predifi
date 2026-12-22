@@ -190,6 +190,207 @@ export function validateRelease(example) {
   if (example.client_release_manifests != null) {
     validateClientReleaseManifests(example.client_release_manifests, version, artifacts);
   }
+
+  // Verify release attestation before any deployment promotion is permitted.
+  // Attestations are mandatory: missing or malformed provenance fails closed.
+  verifyReleaseAttestation(example.attestation, {
+    sourceCommit: source.commit,
+    releaseTag: source.tag,
+    artifactDigests: Object.values(artifacts).map((a) => `sha256:${a.sha256}`),
+    policy: example.attestation_policy,
+  });
+}
+
+const ATTESTATION_TYPE = 'https://predifi.example/attestation/release/v1';
+const ATTESTATION_PREDICATE_TYPE = 'https://predifi.example/attestation/release-provenance/v1';
+const SIGNATURE_ALGORITHM = 'ed25519';
+const TRUSTED_BUILDER_IDS = new Set(['github-actions:predifi/release-workflow']);
+
+function canonicalize(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map(canonicalize).join(',') + ']';
+  }
+  const keys = Object.keys(value).sort();
+  return (
+    '{' +
+    keys.map((key) => JSON.stringify(key) + ':' + canonicalize(value[key])).join(',') +
+    '}'
+  );
+}
+
+function decodeBase64(value, label) {
+  requireCond(typeof value === 'string' && value.length > 0, `missing attestation ${label}`);
+  requireCond(
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value) && value.length % 4 === 0,
+    `malformed attestation ${label}`
+  );
+  return Buffer.from(value, 'base64');
+}
+
+function loadTrustedKeys(trustedKeys) {
+  const keys = trustedKeys || process.env.PREDIFI_RELEASE_TRUSTED_KEYS;
+  requireCond(keys != null, 'missing trusted attestation keys');
+  let parsed = keys;
+  if (typeof keys === 'string') {
+    try {
+      parsed = JSON.parse(keys);
+    } catch {
+      throw new Error('malformed trusted attestation keys');
+    }
+  }
+  requireCond(
+    parsed != null && typeof parsed === 'object' && !Array.isArray(parsed),
+    'malformed trusted attestation keys'
+  );
+  const entries = Object.entries(parsed);
+  requireCond(entries.length > 0, 'missing trusted attestation keys');
+  const result = new Map();
+  for (const [keyId, publicKey] of entries) {
+    requireCond(typeof keyId === 'string' && keyId.length > 0, 'malformed trusted key id');
+    requireCond(
+      typeof publicKey === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(publicKey),
+      `malformed trusted public key for ${keyId}`
+    );
+    result.set(keyId, Buffer.from(publicKey, 'base64'));
+  }
+  return result;
+}
+
+/**
+ * Verify a release attestation against trusted keys, expected source/builder
+ * identity, and the release policy. Fails closed on any missing or mismatched
+ * provenance. Returns the verified attestation summary on success.
+ */
+export function verifyReleaseAttestation(attestation, expected = {}) {
+  requireCond(attestation != null && typeof attestation === 'object', 'missing release attestation');
+  requireCond(attestation.type === ATTESTATION_TYPE, 'unsupported attestation type');
+  requireCond(
+    attestation.predicate_type === ATTESTATION_PREDICATE_TYPE,
+    'unsupported attestation predicate type'
+  );
+
+  const subject = attestation.subject;
+  requireCond(Array.isArray(subject) && subject.length > 0, 'missing attestation subject');
+  for (const item of subject) {
+    requireCond(item != null && typeof item === 'object', 'malformed attestation subject');
+    requireCond(typeof item.name === 'string' && item.name.length > 0, 'missing attestation subject name');
+    requireCond(
+      typeof item.digest === 'string' && /^sha256:[0-9a-f]{64}$/.test(item.digest),
+      'invalid attestation subject digest'
+    );
+  }
+
+  const predicate = attestation.predicate;
+  requireCond(predicate != null && typeof predicate === 'object', 'missing attestation predicate');
+  requireCond(
+    typeof predicate.source_revision === 'string' && /^[0-9a-f]{40}$/.test(predicate.source_revision),
+    'invalid attestation source revision'
+  );
+  requireCond(
+    typeof predicate.builder_id === 'string' && predicate.builder_id.length > 0,
+    'missing attestation builder identity'
+  );
+  requireCond(
+    TRUSTED_BUILDER_IDS.has(predicate.builder_id),
+    'untrusted attestation builder identity'
+  );
+  requireCond(
+    typeof predicate.release_tag === 'string' && predicate.release_tag.length > 0,
+    'missing attestation release tag'
+  );
+  requireCond(
+    Array.isArray(predicate.artifact_digests) && predicate.artifact_digests.length > 0,
+    'missing attestation artifact digests'
+  );
+  for (const digest of predicate.artifact_digests) {
+    requireCond(
+      typeof digest === 'string' && /^sha256:[0-9a-f]{64}$/.test(digest),
+      'invalid attestation artifact digest'
+    );
+  }
+
+  // Compare attestation identity against the manifest's expected values.
+  if (expected.sourceCommit != null) {
+    requireCond(
+      predicate.source_revision === expected.sourceCommit,
+      'attestation source revision mismatch'
+    );
+  }
+  if (expected.releaseTag != null) {
+    requireCond(predicate.release_tag === expected.releaseTag, 'attestation release tag mismatch');
+  }
+  if (expected.builderId != null) {
+    requireCond(predicate.builder_id === expected.builderId, 'attestation builder identity mismatch');
+  }
+  if (expected.artifactDigests != null) {
+    const expectedSorted = [...expected.artifactDigests].sort();
+    const actualSorted = [...predicate.artifact_digests].sort();
+    requireCond(
+      JSON.stringify(actualSorted) === JSON.stringify(expectedSorted),
+      'attestation artifact digest mismatch'
+    );
+  }
+
+  // Evaluate policy constraints (e.g. required builder allowlist / max age).
+  const policy = expected.policy;
+  if (policy != null) {
+    requireCond(policy != null && typeof policy === 'object', 'malformed attestation policy');
+    if (policy.require_builder_allowlist === true) {
+      requireCond(
+        Array.isArray(policy.allowed_builders) && policy.allowed_builders.length > 0,
+        'missing attestation policy builder allowlist'
+      );
+      requireCond(
+        policy.allowed_builders.includes(predicate.builder_id),
+        'attestation builder not permitted by policy'
+      );
+    }
+    if (policy.require_signed === true) {
+      requireCond(attestation.signature != null, 'missing attestation signature');
+    }
+  }
+
+  // Verify the cryptographic signature over the canonical attestation payload.
+  const signature = attestation.signature;
+  requireCond(signature != null && typeof signature === 'object', 'missing attestation signature');
+  requireCond(signature.algorithm === SIGNATURE_ALGORITHM, 'unsupported attestation signature algorithm');
+  requireCond(typeof signature.key_id === 'string' && signature.key_id.length > 0, 'missing attestation key id');
+  const signatureBytes = decodeBase64(signature.value, 'signature');
+
+  const trustedKeys = loadTrustedKeys(expected.trustedKeys);
+  const publicKey = trustedKeys.get(signature.key_id);
+  requireCond(publicKey != null, 'untrusted attestation signing key');
+
+  const payload = canonicalize({
+    type: attestation.type,
+    predicate_type: attestation.predicate_type,
+    subject: attestation.subject,
+    predicate: attestation.predicate,
+  });
+
+  let verified = false;
+  try {
+    const keyObject = crypto.createPublicKey({
+      key: publicKey,
+      format: 'der',
+      type: 'spki',
+    });
+    verified = crypto.verify(null, Buffer.from(payload, 'utf8'), keyObject, signatureBytes);
+  } catch {
+    verified = false;
+  }
+  requireCond(verified, 'invalid attestation signature');
+
+  return {
+    sourceRevision: predicate.source_revision,
+    builderId: predicate.builder_id,
+    releaseTag: predicate.release_tag,
+    artifactDigests: [...predicate.artifact_digests],
+    keyId: signature.key_id,
+  };
 }
 
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -698,6 +899,157 @@ export function runValidationSuite(targetFile) {
       } catch (err) {
         requireCond(err.message === expected, `unexpected rejection: ${err.message}`);
         console.log(`PASS: rejected ${expected}`);
+      }
+    }
+  }
+
+  // Negative test cases: release attestation verification (fail closed)
+  {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const publicDer = publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+    const trustedKeys = { 'test-release-key': publicDer };
+
+    const buildAttestation = (overrides = {}) => {
+      const base = {
+        type: 'https://predifi.example/attestation/release/v1',
+        predicate_type: 'https://predifi.example/attestation/release-provenance/v1',
+        subject: [
+          {
+            name: 'predifi-contract',
+            digest: `sha256:${example.artifacts.find((a) => a.id === 'predifi-contract').sha256}`,
+          },
+        ],
+        predicate: {
+          source_revision: example.source.commit,
+          builder_id: 'github-actions:predifi/release-workflow',
+          release_tag: example.source.tag,
+          artifact_digests: example.artifacts.map((a) => `sha256:${a.sha256}`),
+        },
+      };
+      const merged = { ...base, ...overrides };
+      const payload = canonicalize({
+        type: merged.type,
+        predicate_type: merged.predicate_type,
+        subject: merged.subject,
+        predicate: merged.predicate,
+      });
+      const sig = crypto.sign(null, Buffer.from(payload, 'utf8'), privateKey);
+      merged.signature = {
+        algorithm: 'ed25519',
+        key_id: 'test-release-key',
+        value: sig.toString('base64'),
+      };
+      return merged;
+    };
+
+    const expected = {
+      sourceCommit: example.source.commit,
+      releaseTag: example.source.tag,
+      artifactDigests: example.artifacts.map((a) => `sha256:${a.sha256}`),
+      trustedKeys,
+      policy: {
+        require_signed: true,
+        require_builder_allowlist: true,
+        allowed_builders: ['github-actions:predifi/release-workflow'],
+      },
+    };
+
+    // Valid attestation passes and returns the verified summary.
+    const valid = buildAttestation();
+    const summary = verifyReleaseAttestation(valid, expected);
+    requireCond(summary.sourceRevision === example.source.commit, 'attestation summary mismatch');
+    console.log('PASS: valid release attestation verified');
+
+    // Missing attestation fails closed.
+    try {
+      verifyReleaseAttestation(null, expected);
+      throw new Error('expected rejection');
+    } catch (err) {
+      requireCond(err.message === 'missing release attestation', `unexpected rejection: ${err.message}`);
+      console.log('PASS: rejected missing release attestation');
+    }
+
+    // Mismatched source revision fails.
+    {
+      const changed = buildAttestation();
+      changed.predicate.source_revision = '2'.repeat(40);
+      try {
+        verifyReleaseAttestation(changed, expected);
+        throw new Error('expected rejection');
+      } catch (err) {
+        requireCond(
+          err.message === 'attestation source revision mismatch',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected attestation source revision mismatch');
+      }
+    }
+
+    // Untrusted builder identity fails.
+    {
+      const changed = buildAttestation();
+      changed.predicate.builder_id = 'untrusted-builder';
+      try {
+        verifyReleaseAttestation(changed, expected);
+        throw new Error('expected rejection');
+      } catch (err) {
+        requireCond(
+          err.message === 'untrusted attestation builder identity',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected untrusted attestation builder identity');
+      }
+    }
+
+    // Tampered signature fails.
+    {
+      const changed = buildAttestation();
+      changed.predicate.release_tag = 'tampered-tag';
+      try {
+        verifyReleaseAttestation(changed, expected);
+        throw new Error('expected rejection');
+      } catch (err) {
+        requireCond(err.message === 'invalid attestation signature', `unexpected rejection: ${err.message}`);
+        console.log('PASS: rejected invalid attestation signature');
+      }
+    }
+
+    // Untrusted signing key fails.
+    {
+      const changed = buildAttestation();
+      changed.signature.key_id = 'unknown-key';
+      try {
+        verifyReleaseAttestation(changed, expected);
+        throw new Error('expected rejection');
+      } catch (err) {
+        requireCond(
+          err.message === 'untrusted attestation signing key',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected untrusted attestation signing key');
+      }
+    }
+
+    // Policy builder allowlist rejection.
+    {
+      const changed = buildAttestation();
+      const strictPolicy = {
+        ...expected,
+        policy: {
+          require_signed: true,
+          require_builder_allowlist: true,
+          allowed_builders: ['github-actions:other-workflow'],
+        },
+      };
+      try {
+        verifyReleaseAttestation(changed, strictPolicy);
+        throw new Error('expected rejection');
+      } catch (err) {
+        requireCond(
+          err.message === 'attestation builder not permitted by policy',
+          `unexpected rejection: ${err.message}`
+        );
+        console.log('PASS: rejected attestation builder not permitted by policy');
       }
     }
   }

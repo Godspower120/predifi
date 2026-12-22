@@ -85,6 +85,50 @@ use uuid::Uuid;
 use crate::metrics::SharedMetrics;
 use crate::trace_propagation::{self, TRACEPARENT_HEADER, TRACESTATE_HEADER};
 
+// ── Field classification policy ──────────────────────────────────────────────
+//
+// Request logs may only carry **public** or **operational** data. Personal
+// data (wallet addresses, user identifiers, correlation IDs supplied by
+// callers, raw trace IDs, query strings) must never be emitted verbatim.
+//
+// | Field             | Class       | Log treatment                          |
+// |-------------------|-------------|----------------------------------------|
+// | `http.method`     | public      | emitted verbatim                       |
+// | `http.route`      | public      | emitted (path only, query stripped)    |
+// | `http.status_code`| operational | emitted verbatim                       |
+// | `http.duration_ms`| operational | emitted verbatim                       |
+// | `pool_id`         | operational | emitted verbatim                       |
+// | `sampled`         | operational | emitted verbatim                       |
+// | `user_address`    | personal    | replaced by hourly pseudonym           |
+// | `correlation_id`  | personal    | replaced by redacted value             |
+// | `trace_id`        | personal    | truncated to 8-char prefix             |
+// | `tracestate`      | personal    | never recorded                         |
+
+/// Maximum length of a correlation ID we echo into logs. Longer values are
+/// treated as unbounded identifiers and replaced by a truncated form.
+const MAX_CORRELATION_ID_LEN: usize = 64;
+
+/// Redact a correlation ID for log output.
+///
+/// Correlation IDs are caller-supplied and therefore personal/untrusted: they
+/// can carry arbitrary content (emails, tokens, log-injection payloads) and
+/// unbounded cardinality. Short, safe values are kept so request chains remain
+/// correlatable; anything else is truncated to a prefix.
+pub fn redact_correlation_id(correlation_id: &str) -> String {
+    if correlation_id.is_empty() {
+        return String::new();
+    }
+    let is_safe = correlation_id.len() <= MAX_CORRELATION_ID_LEN
+        && correlation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if is_safe {
+        return correlation_id.to_string();
+    }
+    let prefix: String = correlation_id.chars().take(8).collect();
+    format!("{prefix}{REDACTED_ADDRESS_SUFFIX}")
+}
+
 /// Requests that take longer than this threshold are logged at `WARN` level
 /// even when the status code indicates success.
 const SLOW_REQUEST_THRESHOLD_MS: u128 = 1_000;
@@ -389,10 +433,14 @@ where
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         // ── Extract per-request context ────────────────────────────────────
         let method = req.method().to_string();
+        // `http.route` is public, but only the path component is logged; the
+        // query string may carry personal data (e.g. emails, tokens) and is
+        // deliberately excluded.
         let path = req.uri().path().to_string();
         let correlation_id = extract_correlation_id(req.headers());
         let traceparent = extract_traceparent(req.headers());
-        let tracestate = extract_tracestate(req.headers());
+        // `tracestate` is classified as personal and is intentionally not
+        // extracted or recorded in logs.
         let user_address = extract_user_address(req.headers())
             // Use a keyed pseudonym instead of a raw-address prefix truncation.
             // The pseudonym is stable within an hour, so traces from the same
@@ -422,16 +470,19 @@ where
             }
         };
         let redacted_trace_id = redact_trace_id(&trace_id);
+        let redacted_correlation_id = redact_correlation_id(&correlation_id);
 
         // Build the span.  All per-request context is attached here so the
         // JSON formatter emits it once under "span", not duplicated in each
-        // log field.
+        // log field.  Only public and operational fields are emitted verbatim;
+        // personal fields are pseudonymised or redacted per the field
+        // classification policy above.
         let span = info_span!(
             "http.request",
             http.method = %method,
             http.route = %path,
             trace_id = %redacted_trace_id,
-            correlation_id = %correlation_id,
+            correlation_id = %redacted_correlation_id,
             user_address = %user_address,
             pool_id = pool_id.as_deref().unwrap_or(""),
             span_id = %trace_ctx.span_id,
@@ -458,10 +509,6 @@ where
             );
             span.set_parent(parent_ctx);
         }
-        if let Some(state) = &tracestate {
-            span.record("tracestate", state.as_str());
-        }
-
         let inner_future = self.inner.call(req);
 
         let scoped = trace_propagation::scope(trace_ctx, async move {
@@ -809,5 +856,119 @@ mod tests {
             .expect("request should succeed");
 
         assert_eq!(response.status(), http::StatusCode::OK);
+    }
+
+    // ── Field classification tests ─────────────────────────────────────────
+
+    #[test]
+    fn redact_correlation_id_keeps_safe_short_values() {
+        assert_eq!(redact_correlation_id("trace-abc-123"), "trace-abc-123");
+        assert_eq!(redact_correlation_id(""), "");
+    }
+
+    #[test]
+    fn redact_correlation_id_truncates_personal_or_unsafe_values() {
+        // An email-shaped correlation ID is personal data and must not be
+        // emitted verbatim.
+        let email = "alice@example.com";
+        let redacted = redact_correlation_id(email);
+        assert_eq!(redacted, "alice@ex...");
+        assert!(!redacted.contains("example.com"));
+
+        // Oversized identifiers are truncated as unbounded identifiers.
+        let long = "a".repeat(200);
+        let redacted_long = redact_correlation_id(&long);
+        assert_eq!(redacted_long, format!("aaaaaaaa..."));
+        assert!(redacted_long.len() < long.len());
+    }
+
+    #[test]
+    fn redact_address_never_exposes_full_wallet() {
+        let wallet = "GABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let redacted = redact_address(wallet);
+        assert_eq!(redacted, "GABCDEFG...");
+        assert!(!redacted.contains("234567"));
+    }
+
+    #[test]
+    fn extract_pool_id_ignores_query_string_personal_data() {
+        // Query strings are not part of the logged route; only the path is
+        // classified as public.
+        let path = "/api/v1/pools/42/predictions";
+        assert_eq!(extract_pool_id(path), Some("42".to_string()));
+    }
+
+    #[tokio::test]
+    async fn logging_layer_emits_operational_fields_and_redacts_personal_ones() {
+        use std::sync::Mutex;
+        use tracing::subscriber::with_default;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(capture.clone())
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+
+        let app = Router::new()
+            .route("/api/v1/pools/42/predictions", get(|| async { "ok" }))
+            .layer(LoggingLayer::new());
+
+        let request = Request::builder()
+            .uri("/api/v1/pools/42/predictions?email=alice%40example.com")
+            .header("x-correlation-id", "alice@example.com")
+            .header("x-user-address", "GABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+            .header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )
+            .header("tracestate", "vendor=personal-value")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = with_default(subscriber, || {
+            futures::executor::block_on(app.oneshot(request))
+        })
+        .expect("request should succeed");
+        assert_eq!(response.status(), http::StatusCode::OK);
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+
+        // Operational / public fields are emitted.
+        assert!(logs.contains("\"http.method\":\"GET\""), "logs: {logs}");
+        assert!(
+            logs.contains("\"http.route\":\"/api/v1/pools/42/predictions\""),
+            "logs: {logs}"
+        );
+        assert!(logs.contains("\"pool_id\":\"42\""), "logs: {logs}");
+        assert!(logs.contains("\"http.status_code\":200"), "logs: {logs}");
+
+        // Personal fields are redacted or excluded.
+        assert!(!logs.contains("alice@example.com"), "logs: {logs}");
+        assert!(!logs.contains("GABCDEFGHIJKLMNOPQRSTUVWXYZ234567"), "logs: {logs}");
+        assert!(!logs.contains("4bf92f3577b34da6a3ce929d0e0e4736"), "logs: {logs}");
+        assert!(!logs.contains("vendor=personal-value"), "logs: {logs}");
+        assert!(!logs.contains("email="), "logs: {logs}");
     }
 }

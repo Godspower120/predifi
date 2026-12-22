@@ -15,6 +15,77 @@ use crate::{
 };
 
 // ---------------------------------------------------------------------------
+// Field classification (#493)
+//
+// Every field emitted by this module is classified so that API responses,
+// exports, logs, analytics, retention, and deletion can be audited against a
+// single policy. Personal fields (wallet addresses, participant addresses,
+// transaction hashes, position/claim identifiers, and free-form error text)
+// must never be emitted in bulk exports or analytics payloads; operational
+// fields (market ids, outcomes, amounts, statuses, deadlines) and public
+// fields (schema/network metadata) remain compatible.
+// ---------------------------------------------------------------------------
+
+/// Policy classification for a database/API field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldClass {
+    /// Identifies a natural person or their on-chain activity (PII-adjacent).
+    Personal,
+    /// Internal operational data; safe for API consumers, not for analytics.
+    Operational,
+    /// Publicly derivable data; safe for exports and analytics.
+    Public,
+}
+
+/// Classification of a single field name as emitted by the portfolio API.
+pub fn classify_field(field: &str) -> FieldClass {
+    match field {
+        // Personal: wallet/participant addresses, tx hashes, and record ids.
+        "address"
+        | "participant_address"
+        | "tx_hash"
+        | "tx_link"
+        | "claim_tx"
+        | "claim_id"
+        | "position_id"
+        | "source_event_id"
+        | "settlement_event_id"
+        | "event_id"
+        | "governance_decision_ref"
+        | "simulation_error"
+        | "error" => FieldClass::Personal,
+
+        // Public: schema/network metadata and market-level facts.
+        "schema_version"
+        | "network"
+        | "market_id"
+        | "market_title"
+        | "outcome"
+        | "timestamp"
+        | "event_type" => FieldClass::Public,
+
+        // Everything else (amounts, shares, statuses, deadlines) is operational.
+        _ => FieldClass::Operational,
+    }
+}
+
+/// True when a field may be included in bulk exports and analytics payloads.
+pub fn is_exportable(field: &str) -> bool {
+    !matches!(classify_field(field), FieldClass::Personal)
+}
+
+/// Redact a personal value for logs/analytics while keeping it correlatable.
+pub fn redact_personal(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 8 {
+        return "***".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 
@@ -436,8 +507,10 @@ async fn get_activity_csv(
     // Schema header comment lines (documented schema version + network).
     out.push_str(&format!("# schema_version={}\n", CSV_SCHEMA_VERSION));
     out.push_str(&format!("# network={}\n", csv_escape(&network)));
+    // Personal fields (tx_hash, position_id, source_event_id) are excluded
+    // from the bulk export per the field classification policy (#493).
     out.push_str(
-        "schema_version,network,timestamp,event_type,market_id,outcome,asset,amount,decimals,tx_hash,position_id,source_event_id,claim_deadline,residual_disposition,compensation_role,refund_amount,fee_amount,referral_amount\n",
+        "schema_version,network,timestamp,event_type,market_id,outcome,asset,amount,decimals,claim_deadline,residual_disposition,compensation_role,refund_amount,fee_amount,referral_amount\n",
     );
 
     for row in page.rows {
@@ -451,9 +524,6 @@ async fn get_activity_csv(
             row.asset,
             row.amount,
             row.decimals.to_string(),
-            row.tx_hash,
-            row.position_id,
-            row.source_event_id,
             row.claim_deadline.unwrap_or_default(),
             row.residual_disposition.unwrap_or_default(),
             row.compensation_role.unwrap_or_default(),
@@ -1071,6 +1141,88 @@ mod tests {
         assert!(body.contains("schema_version,network,timestamp,event_type"));
         // Formula injection guard applied to the market_id cell.
         assert!(body.contains("'=cmd|' /C calc'!A0"));
+        // Personal fields are excluded from the bulk export (#493).
+        assert!(!body.contains("tx_hash"));
+        assert!(!body.contains("position_id"));
+        assert!(!body.contains("source_event_id"));
+        assert!(!body.contains("0xdeadbeef"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Field classification policy tests (#493)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn field_classification_covers_personal_operational_and_public() {
+        assert_eq!(classify_field("address"), FieldClass::Personal);
+        assert_eq!(classify_field("tx_hash"), FieldClass::Personal);
+        assert_eq!(classify_field("participant_address"), FieldClass::Personal);
+        assert_eq!(classify_field("simulation_error"), FieldClass::Personal);
+        assert_eq!(classify_field("market_id"), FieldClass::Public);
+        assert_eq!(classify_field("network"), FieldClass::Public);
+        assert_eq!(classify_field("amount"), FieldClass::Operational);
+        assert_eq!(classify_field("status"), FieldClass::Operational);
+        assert_eq!(classify_field("claim_deadline"), FieldClass::Operational);
+    }
+
+    #[test]
+    fn exportable_fields_exclude_personal_only() {
+        assert!(!is_exportable("address"));
+        assert!(!is_exportable("tx_hash"));
+        assert!(!is_exportable("claim_id"));
+        assert!(is_exportable("market_id"));
+        assert!(is_exportable("amount"));
+        assert!(is_exportable("status"));
+    }
+
+    #[test]
+    fn redaction_preserves_correlation_without_full_value() {
+        let addr = "0xabc0000000000000000000000000000000000001";
+        let redacted = redact_personal(addr);
+        assert_ne!(redacted, addr);
+        assert!(redacted.starts_with("0xab"));
+        assert!(redacted.ends_with("0001"));
+        assert_eq!(redact_personal("short"), "***");
+    }
+
+    #[tokio::test]
+    async fn exposure_response_keeps_public_and_operational_fields() {
+        let state = test_state();
+        let address = "0xabc0000000000000000000000000000000000006";
+        let entries = vec![LedgerEntry {
+            market_id: "mkt-a".into(),
+            outcome: "yes".into(),
+            amount: Decimal::new(2, 0),
+            price: Some(Decimal::ONE),
+            kind: "estimate",
+        }];
+        state
+            .db
+            .seed_portfolio_exposure_for_tests(
+                address,
+                &exposure_rows_from_reference(&reference_exposure(&entries, true).1),
+            )
+            .await
+            .unwrap();
+
+        let app = router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/portfolio/{address}/exposure"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = body_json(resp).await;
+        // Public/operational fields remain compatible.
+        assert_eq!(json["total_indexed_value"], "2");
+        assert_eq!(json["rows"][0]["market_id"], "mkt-a");
+        assert_eq!(json["rows"][0]["outcome"], "yes");
+        // Personal field (address) is only echoed for the requested resource.
+        assert_eq!(json["address"], address);
     }
 
     #[tokio::test]

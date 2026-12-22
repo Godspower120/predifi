@@ -1,19 +1,5 @@
 import { PredifiPaginationError, PredifiVersionError } from './errors.js';
 import { PredifiHttp, type PredifiHttpOptions } from './http.js';
-import {
-  assertWalletCapability,
-  assertWalletNetwork,
-  type WalletAdapter,
-  type WalletCapabilities,
-  type WalletIdentity,
-  type WalletNetwork,
-  type WalletSignature,
-  type WalletSimulationRequest,
-  type WalletSimulationResult,
-  type WalletSignRequest,
-  type WalletSignTransactionRequest,
-  type WalletUnsupportedOperation,
-} from './wallet.js';
 import type {
   ApiIndex,
   CreatorStats,
@@ -54,20 +40,6 @@ export interface PredifiClientOptions extends Omit<PredifiHttpOptions, 'baseUrl'
   baseUrl: string;
   network?: PredifiNetworkConfig;
 }
-
-export type {
-  WalletAdapter,
-  WalletCapabilities,
-  WalletIdentity,
-  WalletNetwork,
-  WalletSignature,
-  WalletSimulationRequest,
-  WalletSimulationResult,
-  WalletSignRequest,
-  WalletSignTransactionRequest,
-  WalletUnsupportedOperation,
-};
-export { assertWalletCapability, assertWalletNetwork };
 
 function asQuery(query: object): Record<string, unknown> {
   return query as Record<string, unknown>;
@@ -233,6 +205,11 @@ export class PredifiClient {
     return this.http.apiVersion;
   }
 
+  /** Forget any refreshed access token; the next request calls `auth.getToken` again. */
+  clearAuthCache(): void {
+    this.http.clearAuthCache();
+  }
+
   /** API version advertised by the most recent response. */
   get lastApiVersion(): string | undefined {
     return this.http.lastApiVersion;
@@ -305,31 +282,6 @@ export class PredifiClient {
     return this.http.get<unknown>(`notifications/${encodeURIComponent(address)}`, {
       query: asQuery(query),
     });
-  }
-
-  /**
-   * Check that a wallet adapter advertises the capabilities required for an
-   * operation before it is attempted.
-   *
-   * Throws `UnsupportedOperationError` when the adapter does not declare the
-   * capability, so callers fail fast instead of invoking a wallet that cannot
-   * satisfy the request.
-   */
-  requireWalletCapability(
-    adapter: WalletAdapter,
-    operation: WalletUnsupportedOperation,
-  ): void {
-    assertWalletCapability(adapter, operation);
-  }
-
-  /**
-   * Check that a wallet adapter is bound to the network this client targets.
-   *
-   * Throws `UnsupportedOperationError` when the adapter reports a different
-   * network name than `this.network.name`.
-   */
-  requireWalletNetwork(adapter: WalletAdapter): void {
-    assertWalletNetwork(adapter, this.network);
   }
 
   /**

@@ -16,3 +16,13 @@ export {
   type PredifiHttpOptions,
   type RequestOptions,
 } from './http.js';
+export { type PredifiAuthOptions } from './auth.js';
+export {
+  redactPath,
+  redactQueryKeys,
+  type ErrorInfo,
+  type PredifiInstrumentation,
+  type RequestInfo,
+  type ResponseInfo,
+  type RetryInfo,
+} from './instrumentation.js';

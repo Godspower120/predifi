@@ -26,8 +26,8 @@ We maintain client SDKs for the following languages:
 
 | Language | Repository | Status |
 |----------|------------|-------|
-| TypeScript | `frontend/lib/api/generated.ts` | ✅ Maintained |
-| Python | `tools/python-client/` | 🔄 In progress |
+| TypeScript | `frontend/lib/api/generated.ts`, `clients/typescript/predifi-client/` | ✅ Maintained |
+| Python (async, read-only) | `clients/python/predifi-client/` | ✅ Maintained |
 | Rust | `tools/rust-client/` | ⏳ Planned |
 
 ---

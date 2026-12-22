@@ -1,10 +1,19 @@
+import { AuthSession, type PredifiAuthOptions } from './auth.js';
 import {
   PredifiApiError,
+  PredifiAuthError,
   PredifiNetworkError,
   PredifiValidationError,
   PredifiVersionError,
   extractApiError,
 } from './errors.js';
+import {
+  redactPath,
+  redactQueryKeys,
+  safeInvoke,
+  type PredifiInstrumentation,
+  type RequestInfo,
+} from './instrumentation.js';
 import { isErrorEnvelope, isUnsupportedVersion, parseJson, unwrapEnvelope } from './internal.js';
 
 export interface PredifiHttpOptions {
@@ -18,6 +27,13 @@ export interface PredifiHttpOptions {
   headers?: Record<string, string>;
   /** Abort requests that take longer than this many milliseconds. */
   timeoutMs?: number;
+  /**
+   * Bearer-token injection with single-flight refresh on 401. Tokens are held
+   * in memory only. A caller-supplied `Authorization` header always wins.
+   */
+  auth?: PredifiAuthOptions;
+  /** Opt-in latency/retry/error hooks. Events are redacted; see `instrumentation.ts`. */
+  instrumentation?: PredifiInstrumentation;
 }
 
 export interface RequestOptions {
@@ -40,6 +56,8 @@ export class PredifiHttp {
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Headers;
   private readonly timeoutMs?: number;
+  private readonly auth?: AuthSession;
+  private readonly instrumentation?: PredifiInstrumentation;
 
   constructor(options: PredifiHttpOptions) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
@@ -50,6 +68,13 @@ export class PredifiHttp {
     }
     this.defaultHeaders = new Headers(options.headers);
     this.timeoutMs = options.timeoutMs;
+    this.auth = options.auth ? new AuthSession(options.auth) : undefined;
+    this.instrumentation = options.instrumentation;
+  }
+
+  /** Drop any refreshed token so the next request asks `auth.getToken` again. */
+  clearAuthCache(): void {
+    this.auth?.reset();
   }
 
   resolveUrl(path: string, apiPrefix = true): string {
@@ -83,57 +108,130 @@ export class PredifiHttp {
       payload = typeof body === 'string' ? body : JSON.stringify(body);
     }
 
-    const timeoutSignal = this.timeoutMs ? AbortSignal.timeout(this.timeoutMs) : undefined;
+    const hooks = this.instrumentation;
+    const clock = hooks?.now ?? (() => performance.now());
+    const base: Omit<RequestInfo, 'attempt'> = {
+      method,
+      route: redactPath(path, apiPrefix),
+      queryKeys: redactQueryKeys(query),
+    };
 
+    const callerOwnsAuth = mergedHeaders.has('authorization');
+    const auth = callerOwnsAuth ? undefined : this.auth;
+
+    let attempt = 1;
+    let started = clock();
+    let token: string | undefined;
     let response: Response;
+    let rawBody: string;
     try {
-      response = await this.fetchImpl(url, {
-        method,
-        headers: mergedHeaders,
-        body: payload,
-        signal: signal ?? timeoutSignal,
-      });
-    } catch (cause) {
-      throw new PredifiNetworkError(`request to ${url} failed`, { cause });
-    }
+      token = await auth?.token();
+      while (true) {
+        const attemptHeaders = new Headers(mergedHeaders);
+        if (token) {
+          attemptHeaders.set('authorization', `Bearer ${token}`);
+        }
+        safeInvoke(hooks?.onRequest, { ...base, attempt });
+        started = clock();
 
-    const responseVersion =
-      response.headers.get('x-api-version') ?? response.headers.get('x-predifi-api-version');
-    if (responseVersion) {
-      this.lastApiVersion = responseVersion;
-    }
+        try {
+          response = await this.fetchImpl(url, {
+            method,
+            headers: attemptHeaders,
+            body: payload,
+            signal: signal ?? (this.timeoutMs ? AbortSignal.timeout(this.timeoutMs) : undefined),
+          });
+          rawBody = await response.text();
+        } catch (cause) {
+          throw new PredifiNetworkError(`request to ${url} failed`, { cause });
+        }
 
-    const rawBody = await response.text();
-    const parsed = parseJson(rawBody);
+        safeInvoke(hooks?.onResponse, {
+          ...base,
+          attempt,
+          status: response.status,
+          ok: response.ok,
+          durationMs: clock() - started,
+        });
 
-    if (!response.ok) {
-      if (response.status === 406 || isUnsupportedVersion(parsed)) {
-        throw new PredifiVersionError(
-          `API version ${this.apiVersion ?? '(unspecified)'} is not supported by ${this.baseUrl.origin}`,
-          {
-            status: response.status,
-            requested: this.apiVersion,
-            body: parsed ?? rawBody,
-            rawBody,
-            headers: response.headers,
-          },
-        );
+        if (response.status !== 401 || !auth?.canRefresh) {
+          break;
+        }
+        if (attempt > 1) {
+          throw this.unauthorizedAfterRefresh(response, rawBody);
+        }
+
+        token = await auth.refresh(token);
+        safeInvoke(hooks?.onRetry, {
+          ...base,
+          attempt: attempt + 1,
+          reason: 'auth_refresh',
+          previousStatus: response.status,
+        });
+        attempt += 1;
       }
-      throw PredifiApiError.fromResponse(response, parsed, rawBody);
-    }
 
-    if (isErrorEnvelope(parsed)) {
-      const info = extractApiError(parsed, rawBody, response.status);
-      throw new PredifiApiError(info.message, {
-        ...info,
-        status: response.status,
-        body: parsed,
-        rawBody,
-        headers: response.headers,
+      const responseVersion =
+        response.headers.get('x-api-version') ?? response.headers.get('x-predifi-api-version');
+      if (responseVersion) {
+        this.lastApiVersion = responseVersion;
+      }
+
+      const parsed = parseJson(rawBody);
+
+      if (!response.ok) {
+        if (response.status === 406 || isUnsupportedVersion(parsed)) {
+          throw new PredifiVersionError(
+            `API version ${this.apiVersion ?? '(unspecified)'} is not supported by ${this.baseUrl.origin}`,
+            {
+              status: response.status,
+              requested: this.apiVersion,
+              body: parsed ?? rawBody,
+              rawBody,
+              headers: response.headers,
+            },
+          );
+        }
+        throw PredifiApiError.fromResponse(response, parsed, rawBody);
+      }
+
+      if (isErrorEnvelope(parsed)) {
+        const info = extractApiError(parsed, rawBody, response.status);
+        throw new PredifiApiError(info.message, {
+          ...info,
+          status: response.status,
+          body: parsed,
+          rawBody,
+          headers: response.headers,
+        });
+      }
+
+      return unwrapEnvelope(parsed) as T;
+    } catch (error) {
+      safeInvoke(hooks?.onError, {
+        ...base,
+        attempt,
+        durationMs: clock() - started,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+        status: error instanceof PredifiApiError ? error.status : undefined,
+        errorCode: error instanceof PredifiApiError ? error.code : undefined,
+        retryable: error instanceof PredifiApiError ? error.retryable : undefined,
       });
+      throw error;
     }
+  }
 
-    return unwrapEnvelope(parsed) as T;
+  private unauthorizedAfterRefresh(response: Response, rawBody: string): PredifiAuthError {
+    const parsed = parseJson(rawBody);
+    const info = extractApiError(parsed, rawBody, response.status);
+    return new PredifiAuthError('request was rejected with 401 after refreshing the token', {
+      ...info,
+      reason: 'unauthorized_after_refresh',
+      status: response.status,
+      body: parsed ?? rawBody,
+      rawBody,
+      headers: response.headers,
+    });
   }
 
   get<T>(path: string, options: RequestOptions = {}): Promise<T> {

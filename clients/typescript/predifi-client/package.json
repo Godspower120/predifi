@@ -12,19 +12,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./wallet": {
-      "types": "./dist/wallet/index.d.ts",
-      "import": "./dist/wallet/index.js"
-    },
-    "./manifest": {
-      "types": "./dist/manifest.d.ts",
-      "import": "./dist/manifest.js"
+    "./webhooks": {
+      "types": "./dist/webhooks.d.ts",
+      "import": "./dist/webhooks.js"
     }
   },
   "files": [
     "dist",
-    "README.md",
-    "release-manifest.json"
+    "README.md"
   ],
   "engines": {
     "node": ">=18"
@@ -33,14 +28,13 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "examples:typecheck": "tsc -p tsconfig.examples.json",
-    "test": "npm run build && node --test tests/client.test.mjs",
-    "test:conformance": "npm run build && node --test tests/wallet-conformance.test.mjs",
-    "test:all": "npm run build && node --test tests/client.test.mjs tests/wallet-conformance.test.mjs",
-    "manifest:generate": "node scripts/generate-release-manifest.mjs",
-    "manifest:verify": "node scripts/verify-release-manifest.mjs",
-    "prepublishOnly": "npm run build && npm run manifest:generate"
+    "test": "npm run build && node --test tests/client.test.mjs tests/auth.test.mjs tests/instrumentation.test.mjs tests/webhooks.test.mjs tests/example-replay.test.mjs",
+    "prepublishOnly": "npm run build",
+    "fixtures:generate": "node ../../../sdk/webhook-conformance/generate.mjs",
+    "fixtures:check": "node ../../../sdk/webhook-conformance/generate.mjs --check"
   },
   "devDependencies": {
-    "typescript": "^5.6.3"
+    "typescript": "^5.6.3",
+    "@types/node": "^18.19.0"
   }
 }

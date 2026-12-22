@@ -18,6 +18,11 @@ on:
       - 'docker-compose.yml'
       - 'e2e/wallet/**'
   workflow_dispatch:
+    inputs:
+      include_testnet:
+        description: 'Also deploy ephemeral fixtures and run journeys on public testnet'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,9 +32,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  safety:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm --prefix e2e/wallet run test:safety
+
   wallet:
+    needs: safety
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        network: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_testnet && '["local","testnet"]' || '["local"]') }}
+    env:
+      WALLET_NETWORK: ${{ matrix.network }}
+      WALLET_PROFILE: chrome-desktop
+      WALLET_RESULTS_DIR: ${{ runner.temp }}/wallet-results
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v7
@@ -50,14 +74,23 @@ jobs:
           docker info --format '{{.ServerVersion}}'
       - name: Install wallet test dependencies
         run: npm ci --prefix e2e/wallet --ignore-scripts --no-audit
-      - name: Build, sign and confirm on local Soroban
+      - name: Build, sign and confirm on selected network
         id: e2e
-        run: npm --prefix e2e/wallet run test:local
+        run: npm --prefix e2e/wallet run test:network
+      - name: Upload safe journey evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallet-${{ matrix.network }}
+          path: ${{ runner.temp }}/wallet-results/*.json
+          if-no-files-found: warn
       - name: Result and safe diagnostics
         if: always()
         run: |
           echo "## Soroban wallet E2E" >> "$GITHUB_STEP_SUMMARY"
           echo "Result: ${{ steps.e2e.outcome }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Network: private Quickstart local mode; see the test step for scenario results and the confirmed transaction hash." >> "$GITHUB_STEP_SUMMARY"
-          docker compose -f docker-compose.yml -f e2e/wallet/compose.yml ps stellar || true
-          docker compose -f docker-compose.yml -f e2e/wallet/compose.yml down -v || true
+          echo "Network: $WALLET_NETWORK; see the wallet artifact for scenario results and transaction hashes." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$WALLET_NETWORK" = local ]; then
+            docker compose -f docker-compose.yml -f e2e/wallet/compose.yml ps stellar || true
+            docker compose -f docker-compose.yml -f e2e/wallet/compose.yml down -v || true
+          fi

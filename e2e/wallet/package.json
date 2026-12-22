@@ -2,7 +2,9 @@
   "name": "predifi-wallet-local-e2e",
   "private": true,
   "scripts": {
-    "test:local": "node wallet-local-e2e.mjs"
+    "test:local": "node wallet-local-e2e.mjs",
+    "test:safety": "node --test network-profile.test.mjs",
+    "test:network": "node wallet-local-e2e.mjs"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "17.2.1"

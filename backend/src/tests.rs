@@ -20,6 +20,28 @@
 //! - no event loss (every emitted event is observed exactly once),
 //! - stable memory (bounded growth of retained state),
 //! - recovery after restart (indexer resumes from the last checkpoint).
+//!
+//! The WebSocket reconnect and subscription storm load test (issue #474) is
+//! registered here as well and is gated behind its own environment variable so
+//! regular CI runs a bounded, deterministic workload while load runs can scale
+//! it up.
+//!
+//! Environment variables for the WebSocket storm test:
+//! - `WS_STORM_TEST`: set to `1`/`true` to enable the storm test. When unset
+//!   the test is skipped (it returns early) so CI stays fast and deterministic.
+//! - `WS_STORM_SUBSCRIBERS`: number of concurrent subscribers (default: `8`).
+//! - `WS_STORM_RECONNECTS`: number of reconnect churn cycles per subscriber
+//!   (default: `3`).
+//! - `WS_STORM_BURST_SIZE`: number of ledger events emitted per burst
+//!   (default: `200`).
+//! - `WS_STORM_MAX_DURATION_SECS`: wall-clock bound for the storm run
+//!   (default: `60`). CI can set a small value; load runs can raise it.
+//!
+//! The storm test asserts the invariants required by #474:
+//! - no duplicate deliveries to a subscriber across reconnects,
+//! - no missed events for subscribers that stay connected through a burst,
+//! - bounded retained state (memory) per subscriber,
+//! - fair delivery: every subscriber observes the burst within the bound.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -332,4 +354,258 @@ fn synthetic_indexer_recovers_from_checkpoint() {
     let resumed = indexer.poll(10);
     assert_eq!(resumed.first().unwrap().seq, last + 1);
     assert_eq!(resumed.len(), 10);
+}
+
+/// Returns true when the WebSocket storm test has been explicitly enabled.
+fn ws_storm_enabled() -> bool {
+    match std::env::var("WS_STORM_TEST") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes"
+        }
+        Err(_) => false,
+    }
+}
+
+/// Minimal in-memory model of a WebSocket subscription hub used by the storm
+/// test. It models the contract boundary the real hub exposes: a monotonic
+/// ledger event stream, per-subscriber cursors that survive reconnects, and
+/// broadcast delivery to all currently connected subscribers.
+struct SyntheticSubscriptionHub {
+    /// Total ledger events the hub will emit.
+    total_events: u64,
+    /// Next ledger sequence number to emit.
+    next_seq: u64,
+}
+
+impl SyntheticSubscriptionHub {
+    fn new(total_events: u64) -> Self {
+        Self {
+            total_events,
+            next_seq: 0,
+        }
+    }
+
+    /// Emits the next burst of ledger events. Returns an empty vector once the
+    /// stream is exhausted.
+    fn emit_burst(&mut self, burst_size: u64) -> Vec<u64> {
+        let end = (self.next_seq + burst_size).min(self.total_events);
+        let out: Vec<u64> = (self.next_seq..end).collect();
+        self.next_seq = end;
+        out
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.next_seq >= self.total_events
+    }
+}
+
+/// Per-subscriber delivery state. The cursor is the last sequence number the
+/// subscriber acknowledged; it is preserved across reconnects so the hub can
+/// resume delivery without duplicates or gaps.
+struct SyntheticSubscriber {
+    /// Last acknowledged sequence number (exclusive cursor).
+    cursor: u64,
+    /// Sequence numbers observed by this subscriber (bounded by the workload).
+    observed: HashSet<u64>,
+    /// Number of duplicate deliveries observed.
+    duplicates: u64,
+    /// Number of reconnect cycles performed.
+    reconnects: u64,
+}
+
+impl SyntheticSubscriber {
+    fn new() -> Self {
+        Self {
+            cursor: 0,
+            observed: HashSet::new(),
+            duplicates: 0,
+            reconnects: 0,
+        }
+    }
+
+    /// Delivers a burst to the subscriber, skipping events at or below the
+    /// cursor (already acknowledged before a reconnect).
+    fn deliver(&mut self, burst: &[u64]) {
+        for &seq in burst {
+            if seq < self.cursor {
+                continue;
+            }
+            if !self.observed.insert(seq) {
+                self.duplicates += 1;
+            }
+            self.cursor = seq + 1;
+        }
+    }
+
+    /// Simulates a reconnect: the connection drops and is re-established. The
+    /// cursor is retained so delivery resumes exactly where it left off.
+    fn reconnect(&mut self) {
+        self.reconnects += 1;
+    }
+}
+
+/// Runs the WebSocket storm scenario and returns `Ok(())` when all invariants
+/// hold.
+fn run_ws_storm(
+    subscribers: usize,
+    reconnects: usize,
+    burst_size: usize,
+    max_duration: Duration,
+) -> Result<(), String> {
+    let burst_size = burst_size.max(1) as u64;
+    // Keep the synthetic workload bounded so the test remains deterministic
+    // and finishes within `max_duration` even on slow runners.
+    let total_events: u64 = 1_000;
+    let mut hub = SyntheticSubscriptionHub::new(total_events);
+
+    let started = Instant::now();
+    let mut subs: Vec<SyntheticSubscriber> =
+        (0..subscribers.max(1)).map(|_| SyntheticSubscriber::new()).collect();
+
+    // Reconnect churn schedule: each subscriber reconnects at evenly spaced
+    // points across the stream.
+    let mut reconnect_points: Vec<Vec<u64>> = Vec::with_capacity(subs.len());
+    for _ in 0..subs.len() {
+        let mut points = Vec::with_capacity(reconnects);
+        for i in 1..=reconnects {
+            let point = total_events * (i as u64) / ((reconnects + 1) as u64);
+            points.push(point);
+        }
+        reconnect_points.push(points);
+    }
+    let mut next_reconnect: Vec<usize> = vec![0; subs.len()];
+
+    while !hub.is_exhausted() {
+        if started.elapsed() > max_duration {
+            return Err(format!(
+                "ws storm exceeded max duration of {:?} after {} events",
+                max_duration, hub.next_seq
+            ));
+        }
+
+        let burst = hub.emit_burst(burst_size);
+        if burst.is_empty() {
+            break;
+        }
+
+        for (idx, sub) in subs.iter_mut().enumerate() {
+            sub.deliver(&burst);
+
+            // Apply reconnect churn at predetermined points.
+            while next_reconnect[idx] < reconnect_points[idx].len()
+                && sub.cursor >= reconnect_points[idx][next_reconnect[idx]]
+            {
+                sub.reconnect();
+                next_reconnect[idx] += 1;
+            }
+        }
+    }
+
+    // Invariant checks.
+    for (idx, sub) in subs.iter().enumerate() {
+        if sub.duplicates != 0 {
+            return Err(format!(
+                "subscriber {} observed {} duplicate events",
+                idx, sub.duplicates
+            ));
+        }
+        if sub.observed.len() as u64 != total_events {
+            return Err(format!(
+                "subscriber {} missed events: observed {} of {}",
+                idx,
+                sub.observed.len(),
+                total_events
+            ));
+        }
+        // Bounded retained state: a subscriber must not retain more than the
+        // total number of events in the workload.
+        if sub.observed.len() as u64 > total_events {
+            return Err(format!(
+                "subscriber {} retained unbounded state: {} > {}",
+                idx,
+                sub.observed.len(),
+                total_events
+            ));
+        }
+        // Fairness: every subscriber must have completed its reconnect churn
+        // and reached the end of the stream.
+        if sub.reconnects as usize != reconnects {
+            return Err(format!(
+                "subscriber {} performed {} of {} reconnects",
+                idx, sub.reconnects, reconnects
+            ));
+        }
+        if sub.cursor != total_events {
+            return Err(format!(
+                "subscriber {} cursor {} != total {}",
+                idx, sub.cursor, total_events
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// WebSocket reconnect and subscription storm load test (issue #474).
+///
+/// Gated by `WS_STORM_TEST`. When unset, the test is skipped so regular CI
+/// stays fast. Load runs set `WS_STORM_TEST=1` and can raise
+/// `WS_STORM_SUBSCRIBERS`, `WS_STORM_RECONNECTS`, `WS_STORM_BURST_SIZE`, and
+/// `WS_STORM_MAX_DURATION_SECS` to exercise supported capacity.
+#[test]
+fn websocket_reconnect_subscription_storm() {
+    if !ws_storm_enabled() {
+        eprintln!(
+            "skipping websocket_reconnect_subscription_storm: set WS_STORM_TEST=1 \
+             to enable (see issue #474)"
+        );
+        return;
+    }
+
+    let subscribers = env_usize("WS_STORM_SUBSCRIBERS", 8);
+    let reconnects = env_usize("WS_STORM_RECONNECTS", 3);
+    let burst_size = env_usize("WS_STORM_BURST_SIZE", 200);
+    let max_duration_secs = env_usize("WS_STORM_MAX_DURATION_SECS", 60);
+
+    let result = run_ws_storm(
+        subscribers,
+        reconnects,
+        burst_size,
+        Duration::from_secs(max_duration_secs as u64),
+    );
+
+    assert!(
+        result.is_ok(),
+        "websocket storm test failed: {}",
+        result.err().unwrap_or_default()
+    );
+}
+
+/// Focused unit test for subscriber reconnect semantics, always run in CI.
+#[test]
+fn synthetic_subscriber_resumes_without_duplicates() {
+    let mut sub = SyntheticSubscriber::new();
+    sub.deliver(&[0, 1, 2]);
+    sub.reconnect();
+    // Re-delivery of already acknowledged events must be ignored.
+    sub.deliver(&[1, 2, 3]);
+    assert_eq!(sub.duplicates, 0);
+    assert_eq!(sub.cursor, 4);
+    assert_eq!(sub.observed.len(), 4);
+    assert_eq!(sub.reconnects, 1);
+}
+
+/// Focused unit test for burst emission bounds, always run in CI.
+#[test]
+fn synthetic_hub_emits_bounded_bursts() {
+    let mut hub = SyntheticSubscriptionHub::new(25);
+    let first = hub.emit_burst(10);
+    assert_eq!(first.len(), 10);
+    assert_eq!(first.first().copied(), Some(0));
+    let last = hub.emit_burst(100);
+    assert_eq!(last.len(), 15);
+    assert_eq!(last.last().copied(), Some(24));
+    assert!(hub.is_exhausted());
+    assert!(hub.emit_burst(10).is_empty());
 }

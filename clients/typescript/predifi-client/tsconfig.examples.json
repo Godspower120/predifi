@@ -10,7 +10,8 @@
     "moduleResolution": "Bundler",
     "baseUrl": ".",
     "paths": {
-      "@predifi/client": ["./dist/index.d.ts"]
+      "@predifi/client": ["./dist/index.d.ts"],
+      "@predifi/client/webhooks": ["./dist/webhooks.d.ts"]
     }
   },
   "include": ["examples"]

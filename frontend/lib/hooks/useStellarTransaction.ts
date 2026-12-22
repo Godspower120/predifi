@@ -90,6 +90,11 @@ export interface UseStellarTransactionResult<TParams> {
   /** Transaction hash, retained across ambiguity. */
   hash?: string;
   error?: WalletError;
+  /**
+   * Screen-reader announcement for the current recovery state. Undefined while
+   * idle or running; populated for ambiguous, failed, and confirmed outcomes.
+   */
+  announcement?: string;
   /** The original intent, retained for a confirmed retry. */
   intent: TransactionIntent<TParams> | null;
   /** True when the caller must ask the user before retrying. */
@@ -733,11 +738,31 @@ export function useStellarTransaction<TParams>(
     return undefined;
   }, [error, mutationsDisabled, identityDiagnostic]);
 
+  // Accessibility: a single, stable announcement string describing the
+  // recovery state so screen readers can announce transitions (ambiguous
+  // confirmation prompt, auto-retry, terminal failure, confirmation).
+  const announcement = useMemo<string | undefined>(() => {
+    if (status === "ambiguous") {
+      return (
+        surfacedError?.message ??
+        "Transaction outcome is unclear. Confirm whether to retry."
+      );
+    }
+    if (status === "failed") {
+      return surfacedError?.message ?? "Transaction failed.";
+    }
+    if (status === "confirmed") {
+      return "Transaction confirmed.";
+    }
+    return undefined;
+  }, [status, surfacedError]);
+
   return useMemo(
     () => ({
       status,
       hash,
       error: surfacedError,
+      announcement,
       intent,
       requiresUserConfirmation,
       accountState,
@@ -753,6 +778,7 @@ export function useStellarTransaction<TParams>(
       status,
       hash,
       surfacedError,
+      announcement,
       intent,
       requiresUserConfirmation,
       accountState,

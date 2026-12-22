@@ -188,3 +188,89 @@ is resolved. Storage increases cannot be reverted and do not need to be.
 
 **Escalation:** Not mitigated in 30 minutes → secondary backend-oncall. RDS
 failover, storage, or credential problems → infra-oncall.
+
+---
+
+## Portfolio analytics validation (reference model)
+
+Portfolio analytics endpoints (valuation, PnL, allocation, and time-weighted
+returns) are validated against an independent reference model rather than
+against themselves. The reference model lives in
+`backend/tests/reference/portfolio_model.rs` and is written from the product
+spec (decimal arithmetic, explicit ordering, no shared code with the
+production query layer). The randomized comparison harness is
+`backend/tests/portfolio_analytics_reference.rs`.
+
+### What is compared
+
+For each randomized ledger the harness generates (seeded, so failures are
+reproducible), it asserts that the API response and the reference model agree
+on:
+
+- **Valuation and PnL** at every requested timestamp, including timestamps
+  before the first deposit and after the last event.
+- **Allocation weights** per asset, which must sum to `1.0` (or `0.0` for an
+  empty portfolio) within tolerance.
+- **Time-weighted return** across the full history and across each sub-window
+  requested by the caller.
+
+### Rounding tolerances
+
+All monetary values are compared as `Decimal` (never `f64`). The harness uses
+these tolerances, which are also the contract the API documents:
+
+| Quantity | Tolerance | Rationale |
+| --- | --- | --- |
+| Absolute monetary value (valuation, PnL) | `0.01` (one cent) | API rounds to 2 decimal places at the boundary. |
+| Allocation weight | `1e-6` | Weights are returned with 6 decimal places. |
+| Time-weighted return | `1e-9` | Returns are returned unrounded; only decimal division rounding applies. |
+| Sum of allocation weights | `1e-6` | Must equal `1.0` (or `0.0` when empty). |
+
+A mismatch larger than the tolerance fails the test and prints the seed, the
+ledger, the requested timestamp, and both values so the case can be replayed
+with `PREDIFI_REFERENCE_SEED=<seed>`.
+
+### Missing history
+
+The reference model and the API must agree on how gaps are handled:
+
+- **No events before a timestamp:** valuation is `0`, PnL is `0`, allocation
+  is empty, and the time-weighted return for a window with no prior
+  observation is `null` (not `0`).
+- **Price gap for a held asset:** the last known price is carried forward; if
+  an asset has never had a price, it is excluded from allocation and its
+  contribution to valuation is `0`. The harness generates ledgers with
+  deliberate price gaps and asserts this carry-forward behavior.
+- **Deposit/withdrawal on the same timestamp as a price update:** ordering is
+  deterministic (price update first, then cash flow); the harness includes
+  same-timestamp events to pin this down.
+- **Empty portfolio:** all monetary fields are `0`, allocation is `[]`, and
+  returns are `null`.
+
+### Reproducible validation
+
+Run the reference comparison locally (no network or production data
+required):
+
+```bash
+# Full randomized comparison (default 256 seeds)
+cargo test --manifest-path backend/Cargo.toml --test portfolio_analytics_reference
+
+# Replay a single failing seed
+PREDIFI_REFERENCE_SEED=12345 \
+  cargo test --manifest-path backend/Cargo.toml --test portfolio_analytics_reference
+
+# More iterations for a release candidate
+PREDIFI_REFERENCE_ITERATIONS=2048 \
+  cargo test --manifest-path backend/Cargo.toml --test portfolio_analytics_reference
+```
+
+Validation evidence to attach to the pull request:
+
+1. The command(s) run and their exit status.
+2. The seed range covered (the harness prints `seeds 0..N` on success).
+3. For any tolerance or missing-history change, the updated table above and a
+   link to the reference-model diff that justifies it.
+
+The harness runs in CI on every change to `backend/src/portfolio/` or the
+reference model; a red run blocks merge.

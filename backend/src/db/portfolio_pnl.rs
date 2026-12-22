@@ -558,4 +558,424 @@ mod tests {
         assert_eq!(portfolio.total_net_return, 350);
         assert_eq!(portfolio.total_net_pnl, 150);
     }
+
+    // ── Independent reference model (#482) ───────────────────────────────
+    //
+    // The tests below validate the production calculation against a
+    // deliberately independent, reviewed reference model over randomized
+    // ledgers. The reference model is written from the specification in the
+    // module docs (not by calling into the production code) and uses exact
+    // rational arithmetic (`i128` numerator/denominator pairs) so that every
+    // rounding decision is explicit and auditable.
+    //
+    // Documented tolerances:
+    //
+    // * Rounding: the reference model floors at exactly the same points as
+    //   the specification — `treasury_fee = floor(total * fee_bps / 10_000)`,
+    //   `gross = floor(stake * total / winning)`, and
+    //   `fee_share = floor(stake * treasury_fee / winning)`. Because both
+    //   models floor identically, the tolerance is **exact equality** (zero
+    //   tolerance) for every computable component. Any divergence is a bug,
+    //   not acceptable drift.
+    // * Claimed positions: `net_return` is the chain-derived
+    //   `claimed_amount` exactly; the reference model never recomputes it.
+    // * Missing history: unresolved pools, open positions, and zero-winning-
+    //   stake pools must be reported as missing with the same
+    //   `MissingInputReason`, and excluded from aggregate totals. Partial
+    //   settlement (a mix of realized and open positions) must aggregate the
+    //   realized legs exactly while counting the open legs as missing.
+
+    /// Deterministic xorshift64* PRNG so the randomized tests are
+    /// reproducible without pulling in an external crate.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            // Avoid the all-zero state, which is a fixed point of xorshift.
+            Rng(seed ^ 0x9E37_79B9_7F4A_7C15)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        /// Uniform value in `0..bound` (bound must be > 0).
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next_u64() % bound
+        }
+
+        fn range_i64(&mut self, lo: i64, hi: i64) -> i64 {
+            debug_assert!(lo <= hi);
+            let span = (hi - lo) as u64 + 1;
+            lo + (self.below(span) as i64)
+        }
+    }
+
+    /// Independent reference implementation of a single position's P&L.
+    ///
+    /// Returns `(gross_before_fee, fees, net_return, net_pnl)` for a
+    /// computable position, or `Err(reason)` when a component is missing.
+    /// Written from the specification using explicit floor division on
+    /// non-negative `i128` values.
+    fn reference_position_pnl(
+        inputs: &PositionInputs,
+    ) -> Result<(i64, i64, i64, i64), MissingInputReason> {
+        if inputs.stake < 0
+            || inputs.pool_total_stake < 0
+            || inputs.winning_outcome_stake < 0
+            || inputs.claimed_amount < 0
+        {
+            return Err(MissingInputReason::NegativeInput);
+        }
+
+        if inputs.claimed {
+            // Chain-derived ground truth: never recomputed.
+            let net_pnl = (inputs.claimed_amount as i128) - (inputs.stake as i128);
+            let net_pnl = i64::try_from(net_pnl).map_err(|_| MissingInputReason::AmountOverflow)?;
+            // gross/fees are not re-derivable from a realized payout; the
+            // reference model reports them as 0 placeholders and callers
+            // compare them only for unclaimed positions.
+            return Ok((0, 0, inputs.claimed_amount, net_pnl));
+        }
+
+        if inputs.pool_state != PoolLifecycle::Settled || inputs.winning_outcome.is_none() {
+            return Err(MissingInputReason::PoolUnresolved);
+        }
+        let winning_outcome = inputs.winning_outcome.unwrap();
+
+        if inputs.user_outcome != winning_outcome {
+            let net_pnl = -(inputs.stake as i128);
+            let net_pnl = i64::try_from(net_pnl).map_err(|_| MissingInputReason::AmountOverflow)?;
+            return Ok((0, 0, 0, net_pnl));
+        }
+
+        if inputs.winning_outcome_stake == 0 {
+            return Err(MissingInputReason::ZeroWinningStake);
+        }
+
+        let stake = inputs.stake as i128;
+        let total = inputs.pool_total_stake as i128;
+        let winning = inputs.winning_outcome_stake as i128;
+        let fee_bps = inputs.treasury_fee_bps as i128;
+
+        // Explicit floor division (all operands are non-negative here).
+        let treasury_fee = (total * fee_bps) / 10_000;
+        let gross = (stake * total) / winning;
+        let fee_share = (stake * treasury_fee) / winning;
+        let net = gross - fee_share;
+        let pnl = net - stake;
+
+        let gross = i64::try_from(gross).map_err(|_| MissingInputReason::AmountOverflow)?;
+        let fee_share =
+            i64::try_from(fee_share).map_err(|_| MissingInputReason::AmountOverflow)?;
+        let net = i64::try_from(net).map_err(|_| MissingInputReason::AmountOverflow)?;
+        let pnl = i64::try_from(pnl).map_err(|_| MissingInputReason::AmountOverflow)?;
+        Ok((gross, fee_share, net, pnl))
+    }
+
+    /// Assert the production result matches the reference model exactly.
+    fn assert_matches_reference(inputs: &PositionInputs) {
+        let pnl = calculate_position_pnl(inputs);
+        match reference_position_pnl(inputs) {
+            Ok((gross, fees, net, pnl_value)) => {
+                assert_eq!(
+                    pnl.missing_reason, None,
+                    "reference computed a value but production reported missing: {inputs:?}"
+                );
+                assert_eq!(pnl.net_return, Some(net), "net_return mismatch for {inputs:?}");
+                assert_eq!(pnl.net_pnl, Some(pnl_value), "net_pnl mismatch for {inputs:?}");
+                if inputs.claimed {
+                    assert!(pnl.realized, "claimed position must be realized");
+                    assert_eq!(pnl.gross_payout_before_fee, None);
+                    assert_eq!(pnl.fees, None);
+                } else {
+                    assert!(!pnl.realized);
+                    assert_eq!(
+                        pnl.gross_payout_before_fee,
+                        Some(gross),
+                        "gross mismatch for {inputs:?}"
+                    );
+                    assert_eq!(pnl.fees, Some(fees), "fees mismatch for {inputs:?}");
+                }
+            }
+            Err(reason) => {
+                assert_eq!(
+                    pnl.missing_reason,
+                    Some(reason),
+                    "missing reason mismatch for {inputs:?}"
+                );
+                assert_eq!(pnl.net_return, None);
+                assert_eq!(pnl.net_pnl, None);
+            }
+        }
+    }
+
+    /// Build a randomized but internally consistent ledger of positions.
+    ///
+    /// Each pool is generated once (total stake, winning outcome, fee bps,
+    /// lifecycle) and then several positions are drawn against it, so the
+    /// per-position stakes always sum to the pool total and the winning
+    /// positions' stakes always sum to `winning_outcome_stake`. This keeps
+    /// the generated ledgers realistic (a position's stake never exceeds the
+    /// winning total it is a share of).
+    fn random_ledger(rng: &mut Rng, pool_count: usize) -> Vec<PositionInputs> {
+        let mut positions = Vec::new();
+        for _ in 0..pool_count {
+            let outcome_count = rng.range_i64(2, 4) as i32;
+            let winning_outcome = rng.range_i64(0, (outcome_count - 1) as i64) as i32;
+            let fee_bps = rng.below(10_001) as u32;
+
+            // Choose per-outcome stakes, then derive totals.
+            let mut outcome_stakes = vec![0i64; outcome_count as usize];
+            for slot in outcome_stakes.iter_mut() {
+                *slot = rng.range_i64(0, 10_000);
+            }
+            let pool_total_stake: i64 = outcome_stakes.iter().sum();
+            let winning_outcome_stake = outcome_stakes[winning_outcome as usize];
+
+            // Lifecycle: mostly settled, sometimes open/closed.
+            let pool_state = match rng.below(10) {
+                0 => PoolLifecycle::Active,
+                1 => PoolLifecycle::Closed,
+                _ => PoolLifecycle::Settled,
+            };
+            let winning_field = if pool_state == PoolLifecycle::Settled {
+                Some(winning_outcome)
+            } else {
+                None
+            };
+
+            // Split each outcome's stake into 1..=3 wallet positions.
+            for (outcome_idx, &outcome_stake) in outcome_stakes.iter().enumerate() {
+                if outcome_stake == 0 {
+                    continue;
+                }
+                let parts = rng.range_i64(1, 3);
+                let mut remaining = outcome_stake;
+                for part in 0..parts {
+                    let stake = if part == parts - 1 {
+                        remaining
+                    } else {
+                        let max = remaining / (parts - part);
+                        let s = rng.range_i64(0, max.max(0));
+                        remaining -= s;
+                        s
+                    };
+                    if stake == 0 {
+                        continue;
+                    }
+                    // Some positions are claimed (realized ground truth).
+                    let claimed = rng.below(4) == 0;
+                    let claimed_amount = if claimed {
+                        // Realized payout can differ from the estimate; the
+                        // chain is ground truth.
+                        rng.range_i64(0, stake.saturating_mul(3).max(1))
+                    } else {
+                        0
+                    };
+                    positions.push(PositionInputs {
+                        stake,
+                        pool_total_stake,
+                        winning_outcome_stake,
+                        user_outcome: outcome_idx as i32,
+                        winning_outcome: winning_field,
+                        pool_state,
+                        treasury_fee_bps: fee_bps,
+                        claimed,
+                        claimed_amount,
+                    });
+                }
+            }
+        }
+        positions
+    }
+
+    #[test]
+    fn randomized_ledgers_match_reference_model_exactly() {
+        let mut rng = Rng::new(0xC0FF_EE48_2);
+        for _round in 0..200 {
+            let ledger = random_ledger(&mut rng, 8);
+            for position in &ledger {
+                assert_matches_reference(position);
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_portfolio_aggregates_match_reference_model() {
+        let mut rng = Rng::new(0x4820_4820);
+        for _round in 0..200 {
+            let ledger = random_ledger(&mut rng, 6);
+            let portfolio = calculate_portfolio_pnl(&ledger);
+
+            let mut expected_stake: i128 = 0;
+            let mut expected_net_return: i128 = 0;
+            let mut expected_net_pnl: i128 = 0;
+            let mut expected_computed = 0usize;
+            let mut expected_missing = 0usize;
+            let mut expected_reasons = Vec::new();
+
+            for position in &ledger {
+                expected_stake += position.stake as i128;
+                match reference_position_pnl(position) {
+                    Ok((_, _, net, pnl)) => {
+                        expected_computed += 1;
+                        expected_net_return += net as i128;
+                        expected_net_pnl += pnl as i128;
+                    }
+                    Err(reason) => {
+                        expected_missing += 1;
+                        expected_reasons.push(reason);
+                    }
+                }
+            }
+
+            assert_eq!(portfolio.total_stake, expected_stake);
+            assert_eq!(portfolio.total_net_return, expected_net_return);
+            assert_eq!(portfolio.total_net_pnl, expected_net_pnl);
+            assert_eq!(portfolio.positions_computed, expected_computed);
+            assert_eq!(portfolio.positions_missing, expected_missing);
+            assert_eq!(portfolio.missing_reasons, expected_reasons);
+        }
+    }
+
+    #[test]
+    fn rounding_is_floor_at_every_step() {
+        // Cases chosen so that each division has a non-zero remainder and
+        // the floor (not round-half-up or ceil) is observable.
+        let cases = [
+            // treasury_fee = floor(1000*333/10000) = 33 (not 33.3 -> 33)
+            // gross = floor(100*1000/300) = 333 (not 333.33 -> 333)
+            // fee_share = floor(100*33/300) = 11 (exact)
+            (100i64, 1_000i64, 300i64, 333u32),
+            // treasury_fee = floor(999*1/10000) = 0
+            // gross = floor(1*999/7) = 142 (142.71 -> 142)
+            // fee_share = floor(1*0/7) = 0
+            (1, 999, 7, 1),
+            // treasury_fee = floor(7*9999/10000) = 6 (6.9993 -> 6)
+            // gross = floor(3*7/3) = 7
+            // fee_share = floor(3*6/3) = 6
+            (3, 7, 3, 9_999),
+            // treasury_fee = floor(100*5000/10000) = 50
+            // gross = floor(33*100/50) = 66 (exact)
+            // fee_share = floor(33*50/50) = 33
+            (33, 100, 50, 5_000),
+        ];
+        for (stake, total, winning, fee_bps) in cases {
+            let inputs = winner(stake, total, winning, fee_bps);
+            assert_matches_reference(&inputs);
+            let pnl = calculate_position_pnl(&inputs);
+            // Explicitly assert the floor semantics for the treasury fee.
+            let expected_treasury_fee = (total as i128 * fee_bps as i128) / 10_000;
+            let expected_fee_share = (stake as i128 * expected_treasury_fee) / winning as i128;
+            assert_eq!(pnl.fees, Some(expected_fee_share as i64));
+        }
+    }
+
+    #[test]
+    fn claimed_amount_overrides_estimate_in_reference_comparison() {
+        // Same pool state, but claimed_amount deliberately differs from the
+        // estimate; both models must report the claimed amount.
+        let mut inputs = winner(100, 1_000, 400, 300);
+        inputs.claimed = true;
+        inputs.claimed_amount = 1;
+        assert_matches_reference(&inputs);
+        let pnl = calculate_position_pnl(&inputs);
+        assert_eq!(pnl.net_return, Some(1));
+        assert_eq!(pnl.net_pnl, Some(-99));
+    }
+
+    #[test]
+    fn missing_history_cases_match_reference_model() {
+        // Unresolved (active) pool.
+        let active = PositionInputs {
+            stake: 100,
+            pool_total_stake: 1_000,
+            winning_outcome_stake: 0,
+            user_outcome: 1,
+            winning_outcome: None,
+            pool_state: PoolLifecycle::Active,
+            treasury_fee_bps: 300,
+            claimed: false,
+            claimed_amount: 0,
+        };
+        assert_matches_reference(&active);
+
+        // Closed but not yet settled.
+        let closed = PositionInputs {
+            pool_state: PoolLifecycle::Closed,
+            ..active
+        };
+        assert_matches_reference(&closed);
+
+        // Settled but winning outcome missing (incomplete history).
+        let settled_no_winner = PositionInputs {
+            pool_state: PoolLifecycle::Settled,
+            winning_outcome: None,
+            ..active
+        };
+        assert_matches_reference(&settled_no_winner);
+
+        // Zero winning stake.
+        let zero_winning = winner(100, 1_000, 0, 300);
+        assert_matches_reference(&zero_winning);
+    }
+
+    #[test]
+    fn partial_settlement_ledger_matches_reference_model() {
+        let mut rng = Rng::new(0x5E77_1E48);
+        for _round in 0..100 {
+            let ledger = random_ledger(&mut rng, 4);
+            // Ensure at least one claimed and one open position appear by
+            // mixing in a deterministic pair.
+            let claimed = PositionInputs {
+                stake: 200,
+                pool_total_stake: 0,
+                winning_outcome_stake: 0,
+                user_outcome: 1,
+                winning_outcome: Some(1),
+                pool_state: PoolLifecycle::Settled,
+                treasury_fee_bps: 300,
+                claimed: true,
+                claimed_amount: 350,
+            };
+            let open = PositionInputs {
+                stake: 80,
+                pool_total_stake: 500,
+                winning_outcome_stake: 0,
+                user_outcome: 1,
+                winning_outcome: None,
+                pool_state: PoolLifecycle::Active,
+                treasury_fee_bps: 300,
+                claimed: false,
+                claimed_amount: 0,
+            };
+            let mut combined = ledger;
+            combined.push(claimed);
+            combined.push(open);
+
+            let portfolio = calculate_portfolio_pnl(&combined);
+            let mut expected_net_return: i128 = 0;
+            let mut expected_net_pnl: i128 = 0;
+            let mut expected_missing = 0usize;
+            for position in &combined {
+                match reference_position_pnl(position) {
+                    Ok((_, _, net, pnl)) => {
+                        expected_net_return += net as i128;
+                        expected_net_pnl += pnl as i128;
+                    }
+                    Err(_) => expected_missing += 1,
+                }
+            }
+            assert_eq!(portfolio.total_net_return, expected_net_return);
+            assert_eq!(portfolio.total_net_pnl, expected_net_pnl);
+            assert_eq!(portfolio.positions_missing, expected_missing);
+            assert!(portfolio.positions_missing >= 1, "open leg must be flagged missing");
+        }
+    }
 }

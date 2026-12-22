@@ -1,0 +1,752 @@
+{
+  "version": 1,
+  "description": "PrediFi webhook conformance vectors. Regenerate with `node sdk/webhook-conformance/generate.mjs`.",
+  "header": "X-Predifi-Signature",
+  "algorithm": "HMAC-SHA256 over \"<t>.\" + raw body bytes; header \"t=<unix>,v1=<hex>[,v1=<hex>]\"",
+  "tolerance_seconds": 300,
+  "cases": [
+    {
+      "name": "valid_basic",
+      "description": "Compact JSON signed with the current secret.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "valid_signature_over_raw_bytes",
+      "description": "Whitespace, key order and non-ASCII text are part of the signed bytes; consumers must not re-serialise.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\n  \"data\": {\"note\": \"café ✓ \\u00e9\", \"pool_id\": 7},\n  \"type\": \"pool.created\",\n  \"id\": \"evt_0002\",   \"created_at\": \"2026-01-01T00:00:00Z\"\n}\n",
+      "signature_header": "t=1767225600,v1=5a81046cd7a0d8c5677e3a6668b3b1eebaabd5cfa70c8af071a97005bc2838d5",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0002"
+      }
+    },
+    {
+      "name": "reject_signature_over_reserialised_body",
+      "description": "Signature computed over the compact form of the same JSON must not verify the pretty-printed bytes.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\n  \"data\": {\"note\": \"café ✓ \\u00e9\", \"pool_id\": 7},\n  \"type\": \"pool.created\",\n  \"id\": \"evt_0002\",   \"created_at\": \"2026-01-01T00:00:00Z\"\n}\n",
+      "signature_header": "t=1767225600,v1=7337d97b3086f883f49aadd9643f4ded7ce0c5cbb69b5d55b679de030459ae18",
+      "expect": {
+        "ok": false,
+        "code": "signature_mismatch"
+      }
+    },
+    {
+      "name": "reject_tampered_body",
+      "description": "One byte of the body changed after signing.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":8}}",
+      "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "signature_mismatch"
+      }
+    },
+    {
+      "name": "reject_wrong_secret",
+      "description": "Signed with a secret the consumer does not hold.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=6ee69180b6c393d1590e6efc06e8483b3613dfc0875849075b6b27e7ae7cf7a4",
+      "expect": {
+        "ok": false,
+        "code": "signature_mismatch"
+      }
+    },
+    {
+      "name": "reject_timestamp_not_bound_to_signature",
+      "description": "Signature for t=NOW replayed with a different t.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225610,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "signature_mismatch"
+      }
+    },
+    {
+      "name": "reject_timestamp_too_old",
+      "description": "Timestamp 301s in the past with a tolerance of 300s.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225299,v1=120461258fc8a7fed22baccf434041b83cd0c82d21b80deb2ce70751928cdd38",
+      "expect": {
+        "ok": false,
+        "code": "timestamp_out_of_tolerance"
+      }
+    },
+    {
+      "name": "reject_timestamp_too_new",
+      "description": "Timestamp 301s in the future with a tolerance of 300s.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225901,v1=f53cd30cc892e46e2283d3a1e1a5537228c18891206f50a8a37a557f020bbf35",
+      "expect": {
+        "ok": false,
+        "code": "timestamp_out_of_tolerance"
+      }
+    },
+    {
+      "name": "accept_timestamp_at_past_boundary",
+      "description": "Exactly 300s old is still accepted.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225300,v1=9f2458ec26f0c41b5366db5063094a2945955233fa9ab3700027991cba268a93",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "accept_timestamp_at_future_boundary",
+      "description": "Exactly 300s ahead is still accepted.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225900,v1=db55775aa6db55af91d0639cb0d2523af83d8eaed62882bc3d6b54fcd10a43da",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "timestamp_checked_before_signature",
+      "description": "A stale timestamp with a bad signature reports the timestamp, so skew is diagnosable.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767224600,v1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expect": {
+        "ok": false,
+        "code": "timestamp_out_of_tolerance"
+      }
+    },
+    {
+      "name": "rotation_current_secret",
+      "description": "Sender already uses the new secret.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001",
+        "whsec_test_previous_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "rotation_previous_secret_still_accepted",
+      "description": "Sender not switched yet; old secret still listed.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001",
+        "whsec_test_previous_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=334526194e81a297208dd0be097639b593762e654091753cae306301b979b22d",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "rotation_dual_signature_header",
+      "description": "Sender signs with both; consumer only knows the new one.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=334526194e81a297208dd0be097639b593762e654091753cae306301b979b22d,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "rotation_one_bad_one_good_signature",
+      "description": "A bogus v1 next to a valid one is accepted.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "rotation_retired_secret_rejected",
+      "description": "Old secret removed from the consumer list.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=334526194e81a297208dd0be097639b593762e654091753cae306301b979b22d",
+      "expect": {
+        "ok": false,
+        "code": "signature_mismatch"
+      }
+    },
+    {
+      "name": "reject_missing_header",
+      "description": "No signature header at all.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": null,
+      "expect": {
+        "ok": false,
+        "code": "missing_signature"
+      }
+    },
+    {
+      "name": "reject_empty_header",
+      "description": "Header present but empty.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "",
+      "expect": {
+        "ok": false,
+        "code": "missing_signature"
+      }
+    },
+    {
+      "name": "reject_header_without_timestamp",
+      "description": "No t= entry.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_without_signature",
+      "description": "No v1= entry.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_non_numeric_timestamp",
+      "description": "t is not digits.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=abc,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_negative_timestamp",
+      "description": "t has a sign.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=-1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_duplicate_timestamp",
+      "description": "Two t= entries are ambiguous.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_non_hex_signature",
+      "description": "v1 contains non-hex characters.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_short_signature",
+      "description": "v1 is not 64 hex characters.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_entry_without_equals",
+      "description": "A bare token between entries.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,garbage,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "reject_header_too_many_signatures",
+      "description": "More than 8 v1 entries.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": false,
+        "code": "malformed_signature_header"
+      }
+    },
+    {
+      "name": "accept_header_unknown_scheme_ignored",
+      "description": "Unknown keys (future schemes) are skipped.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v0=deadbeef,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "accept_header_whitespace_after_comma",
+      "description": "Optional spaces around entries.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600, v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+      "expect": {
+        "ok": true,
+        "event_id": "evt_0001"
+      }
+    },
+    {
+      "name": "reject_envelope_not_json",
+      "description": "Signed bytes are not JSON.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "not json",
+      "signature_header": "t=1767225600,v1=4ad0e9dbcf19b00fae4dd19495ace583ddd91b186b7d0a70ca3adde14a731223",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_not_object",
+      "description": "Top level is an array.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "[1,2,3]",
+      "signature_header": "t=1767225600,v1=9f32d87d4c43c32e29d7fa6b2f21d5db3c96535e3c99796e3802b7da8b59045e",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_missing_id",
+      "description": "No id.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"type\":\"x\",\"created_at\":\"t\",\"data\":{}}",
+      "signature_header": "t=1767225600,v1=0ae2f057d011acf96b8e209e2d9ab6ef97a974f425a505ff4570912b442a77da",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_empty_id",
+      "description": "Empty id would defeat replay protection.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=d041b4831310ff6d4390d6631caca8f18913b47d7eb09d83be0159deca3a5d0c",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_numeric_id",
+      "description": "id must be a string.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":12,\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+      "signature_header": "t=1767225600,v1=e089148498192dc8e2cd688fe6e29ffc6f6791164bf561e9f03a65681c15c2a3",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_missing_type",
+      "description": "No type.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"e\",\"created_at\":\"t\",\"data\":{}}",
+      "signature_header": "t=1767225600,v1=6f4cba59099b1f74b49eeef94e94f5b684222df63dca7874de808fb598b12028",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_missing_created_at",
+      "description": "No created_at.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"e\",\"type\":\"x\",\"data\":{}}",
+      "signature_header": "t=1767225600,v1=6b0a535b8d1dba83263238208d900e5177b0e69c5d144e31ede4064dd059c3af",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_data_array",
+      "description": "data must be an object.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"e1\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":[]}",
+      "signature_header": "t=1767225600,v1=ca763e18090339bce082f8cc888df32cf1ba39dbd06097d383069d50f652ad5f",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_data_null",
+      "description": "data must be an object.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body": "{\"id\":\"e2\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":null}",
+      "signature_header": "t=1767225600,v1=5a598fbbbe15a1df8f92dea6d8afd8bb03a52d0e080e11e19b6fbb83c55c9306",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    },
+    {
+      "name": "reject_envelope_invalid_utf8",
+      "description": "Validly signed bytes that are not UTF-8.",
+      "now": 1767225600,
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "body_base64": "eyJpZCI6ImUzIiwidHlwZSI6IngiLCJjcmVhdGVkX2F0IjoidCIsImRhdGEiOnsiayI6Iv/+In19",
+      "signature_header": "t=1767225600,v1=717f9b0bca487eb3419894d21b0cd4d0daaab318a1fb07ca82aeddb7b01bd1f9",
+      "expect": {
+        "ok": false,
+        "code": "malformed_envelope"
+      }
+    }
+  ],
+  "sequences": [
+    {
+      "name": "replay_identical_delivery_rejected",
+      "description": "The exact same request delivered twice inside the window.",
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "steps": [
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        },
+        {
+          "now": 1767225610,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": false,
+            "code": "replayed_delivery"
+          }
+        }
+      ]
+    },
+    {
+      "name": "replay_with_fresh_timestamp_rejected",
+      "description": "Same event id re-signed with a newer timestamp is still a duplicate.",
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "steps": [
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        },
+        {
+          "now": 1767225660,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225660,v1=65e415ac10077d949490a97ba78c6b1e71b3d0214668ece339e994d7491b5250",
+          "expect": {
+            "ok": false,
+            "code": "replayed_delivery"
+          }
+        }
+      ]
+    },
+    {
+      "name": "distinct_event_ids_accepted",
+      "description": "Different ids are independent deliveries.",
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "steps": [
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_a\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=38e0c458705ad2c9f8a17582f70f51bbaa24c0a1944e46979515a13a9ff39db0",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_a"
+          }
+        },
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_b\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=c64b6bbc62df5a13be407f417393790d56fc16f41515210cead17b02211678bf",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_b"
+          }
+        }
+      ]
+    },
+    {
+      "name": "failed_verification_does_not_consume_id",
+      "description": "A forged request must not poison the guard against the real delivery.",
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "steps": [
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "expect": {
+            "ok": false,
+            "code": "signature_mismatch"
+          }
+        },
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        }
+      ]
+    },
+    {
+      "name": "release_allows_sender_retry",
+      "description": "After the handler fails and releases the id, the sender retry is accepted.",
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "steps": [
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        },
+        {
+          "action": "release",
+          "id": "evt_0001"
+        },
+        {
+          "now": 1767225630,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225630,v1=9507c83c7dba57b6f40bdcb025fb16d629c73ea656356b1ce8efd8fe0615de1f",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        }
+      ]
+    },
+    {
+      "name": "captured_request_rejected_after_window",
+      "description": "Replaying the old request after the tolerance window fails the timestamp check.",
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "steps": [
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        },
+        {
+          "now": 1767225901,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": false,
+            "code": "timestamp_out_of_tolerance"
+          }
+        }
+      ]
+    },
+    {
+      "name": "guard_entry_expires_with_window",
+      "description": "Once the window has passed, a newly signed delivery of the same id is accepted.",
+      "secrets": [
+        "whsec_test_current_0001"
+      ],
+      "steps": [
+        {
+          "now": 1767225600,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767225600,v1=ebad523fdd78e918cbaad2f0d6b9979b5179bd42922deede44b2e67fa5b3aa39",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        },
+        {
+          "now": 1767226300,
+          "body": "{\"id\":\"evt_0001\",\"type\":\"pool.created\",\"created_at\":\"2026-01-01T00:00:00Z\",\"data\":{\"pool_id\":7}}",
+          "signature_header": "t=1767226300,v1=182a9e5be3be8e55aacb21df874f1503d0dd428b0eafe528f62781533d8ce9aa",
+          "expect": {
+            "ok": true,
+            "event_id": "evt_0001"
+          }
+        }
+      ]
+    }
+  ]
+}

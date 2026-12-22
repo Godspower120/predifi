@@ -42,6 +42,10 @@ normative reference for its area and includes reproducible validation commands):
 - [478 — Rust undefined-behavior and concurrency analysis jobs](478-rust-ub-concurrency-analysis.md)
   (pinned Miri/sanitizer jobs with bounded runtime and explicit coverage
   exclusions).
+- [475 — Worst-case Soroban ceiling benchmarks](475-soroban-ceilings.md)
+  (maximum outcomes, participants, TTL extensions, oracle state, and
+  settlement measured together; documented ceilings with margin below protocol
+  limits).
 
 Creator bonds, per-market protocol revenue accounting, and end-to-end request
 deadlines are specified in
@@ -354,6 +358,51 @@ storage, and the CI/nightly job that runs the soak.
 - Documentation of the memory bound and the restart schedule used by the
   nightly job.
 
+### #484 — Token callback failures across settlement operations
+
+**Status:** implementation-ready once the failure-matrix tests below exist.
+
+**Affected boundaries:** every contract path that moves tokens — stake,
+claim, refund, and treasury — and the token interface they call. No contract
+interface change is required; the behaviour below is the contract's existing
+atomicity guarantee made explicit and tested.
+
+**Requirements:**
+
+- **Atomicity:** each settlement operation is all-or-nothing. If any token
+  transfer (or callback) in an operation reverts, the entire operation reverts:
+  no partial state writes, no partial token movements, no emitted events.
+- **Revert propagation:** a token transfer revert must surface as a contract
+  error, never be swallowed, downgraded to a warning, or converted into a
+  success with a zero amount.
+- **Nonstandard token behaviour:** tokens that return `false` instead of
+  reverting, return a non-boolean value, return success without moving funds,
+  or invoke a reentrant callback must be handled fail-closed. A transfer that
+  does not demonstrably move the expected amount is treated as a failure.
+- **Reentrancy:** a token callback that re-enters a settlement entry point
+  must be rejected; no nested settlement may observe or mutate intermediate
+  state.
+- **Escrow conservation:** across every path, the sum of tokens held by the
+  contract equals the sum of recorded obligations (stakes, unclaimed claims,
+  refunds owed, treasury accruals) before and after any failed operation. A
+  failed operation leaves this invariant exactly as it found it.
+- **Treasury path:** a failed treasury transfer must not leave fees recorded
+  as collected while the tokens remain in escrow, and must not block or
+  corrupt the user-facing claim/refund that triggered it.
+
+**Validation evidence required in the PR:**
+
+- A failure-matrix test suite covering stake, claim, refund, and treasury
+  paths against: a token that reverts on transfer, a token that returns
+  `false`, a token that returns a non-boolean, a token that reports success
+  without moving funds, and a token that re-enters during transfer. Each case
+  asserts the operation fails, contract state is byte-for-byte unchanged, no
+  events were emitted, and the escrow-conservation invariant holds.
+- A reproducible local run of the contract test suite with the exact commands
+  and output recorded in the PR description.
+- Confirmation that no production keys, secrets, or live-network transactions
+  are included.
+
 ### #478 — Rust undefined-behavior and concurrency analysis jobs
 
 **Status:** implementation-ready once the jobs below are pinned and documented.
@@ -380,6 +429,50 @@ the CI workflow that runs the analysis jobs.
   the PR description, and confirmation that no live-network access or
   production secrets are involved.
 
+### #475 — Worst-case Soroban ceiling benchmarks
+
+**Status:** implementation-ready once the ceiling benchmarks and the budget
+check below pass.
+
+**Affected boundaries:** the contract's storage layout and entry points that
+scale with market size (outcome count, participant count, TTL extensions,
+oracle state, and settlement), and the CI job that enforces the documented
+ceilings.
+
+**Requirements:**
+
+- The benchmark exercises the **worst-case market state** in a single run:
+  the maximum supported number of outcomes, the maximum number of
+  participants, the maximum TTL extensions, the full oracle state, and
+  settlement — measured together, not in isolation, so that combined resource
+  usage is what is bounded.
+- Each measured ceiling (CPU instructions, memory, ledger read/write entries,
+  and transaction size) is recorded in
+  [475 — Worst-case Soroban ceiling benchmarks](475-soroban-ceilings.md)
+  together with the protocol limit it is compared against and the remaining
+  margin.
+- The check **fails before protocol limits are approached**: the documented
+  ceilings must leave a defined safety margin below the Soroban protocol
+  limits, and the budget check exits non-zero when a measured value exceeds
+  its documented ceiling or the margin is eroded.
+- Benchmarks run locally against the contract crate only; no live-network
+  access or production secrets are involved.
+
+**Validation evidence required in the PR:**
+
+- The ceiling benchmark tests and the budget check script, with the documented
+  ceilings and margins updated in
+  [475 — Worst-case Soroban ceiling benchmarks](475-soroban-ceilings.md).
+- A reproducible local run with the exact command and its output recorded in
+  the PR description:
+
+```bash
+cargo test -p predifi-contract --lib gas_budget_tests -- --nocapture --test-threads=1 | python3 scripts/check_gas_budgets.py
+```
+
+- Confirmation that no production keys, secrets, or live-network transactions
+  are included.
+
 ### Reproducible validation commands
 
 Run from the repository root; record the exact commands and their output in
@@ -388,6 +481,9 @@ the pull request description:
 ```bash
 # Contract crate tests (threshold admin, oracle bond, quote parity, decimals bounds)
 cargo test --manifest-path contracts/Cargo.toml
+
+# #484 — token callback failure matrix and escrow conservation
+cargo test --manifest-path contracts/Cargo.toml token_callback
 
 # Backend contract integration tests
 cargo test --manifest-path backend/Cargo.toml contract
@@ -408,6 +504,9 @@ cargo test --manifest-path backend/Cargo.toml indexer_replay_soak -- --ignored
 # #478 — pinned UB/concurrency analysis (see workflow for the exclusion list)
 cargo +nightly miri test --manifest-path contracts/Cargo.toml
 RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test --manifest-path backend/Cargo.toml --target x86_64-unknown-linux-gnu
+
+# #475 — worst-case Soroban ceiling benchmarks and budget check
+cargo test -p predifi-contract --lib gas_budget_tests -- --nocapture --test-threads=1 | python3 scripts/check_gas_budgets.py
 ```
 
 Evidence is not accepted if it was produced against a live network, if it
@@ -669,3 +768,54 @@ configuration) and restart.
 **Escalation:** Not mitigated in 30 minutes → secondary contract-oncall and
 backend-oncall; page `@Web3Novalabs/maintainers` if the contract's registry
 entry points are missing or unreadable.
+
+---
+
+## TokenCallbackFailures
+
+**Owner:** contract-oncall · **Severity:** high
+
+**User impact:** A token transfer fails or behaves nonstandardly during a
+stake, claim, refund, or treasury movement. Because settlement operations are
+atomic, the user sees a failed transaction rather than a partial one; the risk
+is a token that reports success without moving funds, which would break escrow
+conservation if not rejected.
+
+**Model (see [484 — Token callback failures](484-token-callback-failures.md)
+for the normative rules):**
+- Every settlement operation (stake, claim, refund, treasury) is all-or-nothing.
+  A reverted transfer reverts the whole operation: no partial state, no partial
+  token movement, no events.
+- A token that returns `false`, returns a non-boolean, reports success without
+  moving funds, or re-enters during transfer is treated as a failure
+  (fail-closed).
+- Escrow conservation holds at all times: tokens held by the contract equal
+  recorded obligations (stakes, unclaimed claims, refunds owed, treasury
+  accruals). A failed operation leaves the invariant exactly as it found it.
+
+**Diagnosis:**
+1. Identify the failing path from the transaction error and the token contract
+   ID involved; check whether the token is a standard asset or a custom token
+   with nonstandard return behaviour.
+2. Confirm the operation reverted atomically: no state change and no events
+   for the failed transaction.
+3. Check escrow conservation for the affected pool: contract token balance
+   equals the sum of recorded obligations.
+
+**Safe mitigation:**
+1. **Nonstandard token:** do not patch around it in the backend. Follow the
+   contract change workflow in the
+   [maintainer handbook](../maintainer-handbook.md) if the token must be
+   supported.
+2. **Suspected conservation break:** stop settlement for the affected pool via
+   the documented pause path and page maintainers; do not move funds manually.
+
+**Verification:** The failed operation left state and events unchanged, and
+escrow conservation holds for the affected pool.
+
+**Rollback:** No rollback is needed for a correctly reverted operation; restore
+the previous backend release if the failure is surfaced incorrectly.
+
+**Escalation:** Page `@Web3Novalabs/maintainers` for any suspected escrow
+conservation break. Otherwise, not mitigated in 30 minutes → secondary
+contract-oncall and backend-oncall.

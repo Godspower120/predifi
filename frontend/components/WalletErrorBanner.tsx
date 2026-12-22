@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { AlertTriangle, Wallet, XCircle, Clock, Coins, RefreshCw, X, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui";
 import { cn } from "@/lib/utils";
@@ -43,6 +44,12 @@ interface WalletErrorBannerProps {
   onRecheckIdentity?: () => void;
   /** True while a contract-identity re-check is in flight. */
   isRecheckingIdentity?: boolean;
+  /**
+   * When true (default), focus moves to the banner's primary recovery action
+   * (or the banner itself) as soon as the error appears, so keyboard and
+   * screen-reader users land on the recovery path (#479).
+   */
+  autoFocus?: boolean;
   className?: string;
 }
 
@@ -63,15 +70,35 @@ export function WalletErrorBanner({
   identityDiagnostic,
   onRecheckIdentity,
   isRecheckingIdentity = false,
+  autoFocus = true,
   className,
 }: WalletErrorBannerProps) {
   const hasIdentityIssue = Boolean(identityDiagnostic);
+  const bannerRef = useRef<HTMLDivElement>(null);
+  const primaryActionRef = useRef<HTMLButtonElement>(null);
+  const isRejection = error.code === "USER_REJECTED";
+  const isNetworkMismatch = error.code === "NETWORK_MISMATCH";
+  // While the wallet is on the wrong network or the contract identity is
+  // unverified, retrying would submit against an unintended deployment, so
+  // only the re-check actions are offered.
+  const showRetry = Boolean(onRetry) && !isNetworkMismatch && !hasIdentityIssue;
+
+  // Move focus to the primary recovery action (or the banner itself when no
+  // action is available) whenever a new error state is presented (#479).
+  useEffect(() => {
+    if (!autoFocus) return;
+    const target = primaryActionRef.current ?? bannerRef.current;
+    target?.focus({ preventScroll: true });
+  }, [autoFocus, error.code, isRejection, isNetworkMismatch, hasIdentityIssue]);
+
   // A deliberate cancellation is not an error — render neutral copy only.
-  if (error.code === "USER_REJECTED") {
+  if (isRejection) {
     return (
       <div
+        ref={bannerRef}
+        tabIndex={-1}
         className={cn(
-          "rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 text-left",
+          "rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500",
           className
         )}
         data-testid="wallet-rejection-notice"
@@ -94,17 +121,16 @@ export function WalletErrorBanner({
   }
 
   const Icon = ICONS[error.code];
-  const isNetworkMismatch = error.code === "NETWORK_MISMATCH";
-  // While the wallet is on the wrong network or the contract identity is
-  // unverified, retrying would submit against an unintended deployment, so
-  // only the re-check actions are offered.
-  const showRetry = Boolean(onRetry) && !isNetworkMismatch && !hasIdentityIssue;
 
   return (
     <div
+      ref={bannerRef}
       role="alert"
+      aria-live="assertive"
+      aria-atomic="true"
+      tabIndex={-1}
       className={cn(
-        "rounded-xl border border-zinc-800 bg-zinc-900/90 p-4 text-left shadow-lg",
+        "rounded-xl border border-zinc-800 bg-zinc-900/90 p-4 text-left shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500",
         className
       )}
     >
@@ -190,6 +216,7 @@ export function WalletErrorBanner({
           <div className="mt-3 flex flex-wrap gap-2">
             {isNetworkMismatch && onRecheckNetwork && (
               <Button
+                ref={primaryActionRef}
                 type="button"
                 size="small"
                 onClick={onRecheckNetwork}
@@ -202,6 +229,7 @@ export function WalletErrorBanner({
             )}
             {hasIdentityIssue && onRecheckIdentity && (
               <Button
+                ref={primaryActionRef}
                 type="button"
                 size="small"
                 onClick={onRecheckIdentity}
@@ -213,7 +241,7 @@ export function WalletErrorBanner({
               </Button>
             )}
             {showRetry && (
-              <Button type="button" size="small" onClick={onRetry}>
+              <Button ref={primaryActionRef} type="button" size="small" onClick={onRetry}>
                 Try again
               </Button>
             )}

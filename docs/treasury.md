@@ -181,6 +181,84 @@ for routine validation):
   derived is a versioned change and requires an approved design and migration
   plan before implementation.
 
+## Token Callback Failures on Treasury Paths
+
+Treasury sweeps move tokens out of the contract via the token contract's
+transfer interface. A conforming token may invoke a recipient callback during
+the transfer, and that callback can revert, consume unexpected resources, or
+behave in a nonstandard way (for example by returning a success value without
+moving funds, or by re-entering the protocol). The treasury paths must remain
+safe under all of these conditions.
+
+### Expected behavior
+
+| Path | Callback reverts | Nonstandard token behavior |
+|---|---|---|
+| `withdraw_treasury` | The whole call reverts; no ledger entry is updated and no balance moves | Treated as a failed sweep; the call reverts |
+| `emergency_withdraw` | The whole call reverts; no balance moves | Treated as a failed sweep; the call reverts |
+| `set_treasury` | Not applicable (no token transfer) | Not applicable |
+
+Because Soroban rolls back all state changes made by a failed invocation, a
+reverting callback leaves the contract exactly as it was before the call:
+per-market `withdrawn` counters, the treasury aggregate, and the contract's
+token balance are unchanged. Callers must not assume a partial sweep is
+possible; a sweep either completes in full or has no effect.
+
+### Escrow conservation invariant
+
+For every settlement operation that touches escrow — stake, claim, refund,
+and treasury sweep — the following must hold before and after the call:
+
+1. The contract's token balance equals the sum of all outstanding escrowed
+   stakes, unclaimed payouts, accrued referral allocations, and accrued
+   (unwithdrawn) protocol fees.
+2. A failed operation (including any token callback revert) changes neither
+   the token balance nor any of the ledger components above.
+3. A successful operation moves value only between the components listed in
+   (1); no value is created or destroyed.
+
+These invariants are exercised by the focused test suite covering transfer
+reverts and nonstandard token behavior across the stake, claim, refund, and
+treasury paths.
+
+### Validation steps
+
+To reproduce the callback-failure coverage on a local or test network (never
+a live network for routine validation):
+
+1. Run the focused callback-failure tests together with the full suite:
+
+   ```sh
+   cargo test
+   ```
+
+2. Deploy to a local Soroban network with a test token that can be configured
+   to revert on transfer (or to skip the actual balance movement while
+   returning success).
+3. Create a market, place stakes, and settle it so that fees and referral
+   allocations accrue.
+4. Configure the token to revert on transfer, then attempt `withdraw_treasury`
+   and `emergency_withdraw`. Confirm both calls fail and that the contract
+   token balance, per-market `withdrawn`, and the treasury aggregate are
+   unchanged.
+5. Repeat steps 3–4 for the claim and refund paths, confirming that a
+   reverting transfer leaves escrow balances and payout records untouched.
+6. Disable the failure injection and re-run the sweeps; confirm the
+   reconciliation procedure in *Per-Market Protocol Revenue Accounting*
+   passes.
+7. Capture the command output, the injected-failure configuration, and the
+   before/after snapshots as reproducible validation evidence in the pull
+   request.
+
+### Compatibility notes
+
+- No new authority, limit, or storage schema is introduced by this behavior;
+  it documents and tests the existing atomicity guarantees of the treasury
+  paths.
+- Tokens that do not conform to the expected transfer semantics are not
+  supported for treasury sweeps; operators should validate the token contract
+  before configuring it as the treasury token.
+
 ## Unavailable Authority
 
 The contract does **not** implement a multi-signature scheme, a timelock,

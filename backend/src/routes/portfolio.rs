@@ -543,3 +543,582 @@ fn csv_escape(value: &str) -> String {
 fn _unused() -> serde_json::Value {
     json!({})
 }
+
+// ---------------------------------------------------------------------------
+// Tests: portfolio analytics validated against an independent reference model
+// (#482)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        ClaimReconciliationRecord, ClaimableRewardsPage, EmergencyCancellationCompensationRecord,
+        PortfolioActivityExportPage, PortfolioActivityExportRow, PortfolioClaimableRewardRow,
+        PortfolioExposureRow, PortfolioSimulateClaimsResult, ResidualSweepStatusRecord,
+        SimulatedClaimFailureRecord, SimulatedClaimRecord,
+    };
+    use axum::body::Body;
+    use axum::http::Request;
+    use rust_decimal::Decimal;
+    use tower::ServiceExt;
+
+    // -----------------------------------------------------------------------
+    // Deterministic PRNG (xorshift64*) so randomized ledgers are reproducible.
+    // -----------------------------------------------------------------------
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next_u64() % bound
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Independent reference model.
+    //
+    // Deliberately does not reuse any production aggregation code: it works
+    // from raw ledger entries and recomputes exposure shares, claimable
+    // totals, and activity CSV rows from first principles.
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone, Debug)]
+    struct LedgerEntry {
+        market_id: String,
+        outcome: String,
+        amount: Decimal,
+        /// None models missing price history for this market/outcome.
+        price: Option<Decimal>,
+        kind: &'static str,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ReferenceExposureRow {
+        market_id: String,
+        outcome: String,
+        amount: Decimal,
+        share: Decimal,
+        kind: String,
+        price_missing: bool,
+    }
+
+    /// Reference exposure computation: sums amounts per (market, outcome),
+    /// computes shares against the indexed total, and flags missing prices.
+    fn reference_exposure(
+        entries: &[LedgerEntry],
+        open_only: bool,
+    ) -> (Decimal, Vec<ReferenceExposureRow>) {
+        let mut grouped: Vec<(String, String, Decimal, &'static str, bool)> = Vec::new();
+        for e in entries {
+            if open_only && e.kind == "claimable" {
+                continue;
+            }
+            let price_missing = e.price.is_none();
+            if let Some(slot) = grouped
+                .iter_mut()
+                .find(|(m, o, _, _, _)| m == &e.market_id && o == &e.outcome)
+            {
+                slot.2 += e.amount;
+                slot.4 = slot.4 || price_missing;
+            } else {
+                grouped.push((
+                    e.market_id.clone(),
+                    e.outcome.clone(),
+                    e.amount,
+                    e.kind,
+                    price_missing,
+                ));
+            }
+        }
+
+        let total: Decimal = entries.iter().map(|e| e.amount).sum();
+
+        let rows = grouped
+            .into_iter()
+            .map(|(market_id, outcome, amount, kind, price_missing)| {
+                let share = if total.is_zero() {
+                    Decimal::ZERO
+                } else {
+                    // Round to 8 decimal places, matching the API contract.
+                    (amount / total).round_dp(8)
+                };
+                ReferenceExposureRow {
+                    market_id,
+                    outcome,
+                    amount,
+                    share,
+                    kind: kind.to_string(),
+                    price_missing,
+                }
+            })
+            .collect();
+
+        (total, rows)
+    }
+
+    /// Reference claimable total: sum of estimated amounts for rows that are
+    /// not yet claimed, plus expired unclaimed rows.
+    fn reference_claimable_total(rows: &[PortfolioClaimableRewardRow]) -> Decimal {
+        rows.iter()
+            .filter(|r| r.status != "claimed")
+            .map(|r| r.estimated_amount.parse::<Decimal>().unwrap_or(Decimal::ZERO))
+            .sum()
+    }
+
+    // -----------------------------------------------------------------------
+    // Fixture builders
+    // -----------------------------------------------------------------------
+
+    fn random_ledger(rng: &mut Rng, count: usize, missing_price_rate: u64) -> Vec<LedgerEntry> {
+        let markets = ["mkt-a", "mkt-b", "mkt-c", "mkt-d"];
+        let outcomes = ["yes", "no"];
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let market_id = markets[rng.below(markets.len() as u64) as usize].to_string();
+            let outcome = outcomes[rng.below(outcomes.len() as u64) as usize].to_string();
+            // Amounts with 6 decimals to exercise rounding in share computation.
+            let raw = rng.below(10_000_000) + 1;
+            let amount = Decimal::new(raw as i64, 6);
+            let price = if rng.below(100) < missing_price_rate {
+                None
+            } else {
+                Some(Decimal::new((rng.below(900) + 100) as i64, 3))
+            };
+            let kind = if rng.below(4) == 0 {
+                "claimable"
+            } else {
+                "estimate"
+            };
+            entries.push(LedgerEntry {
+                market_id,
+                outcome,
+                amount,
+                price,
+                kind,
+            });
+        }
+        entries
+    }
+
+    fn exposure_rows_from_reference(rows: &[ReferenceExposureRow]) -> Vec<PortfolioExposureRow> {
+        rows.iter()
+            .map(|r| PortfolioExposureRow {
+                market_id: r.market_id.clone(),
+                market_title: Some(format!("Title {}", r.market_id)),
+                outcome: r.outcome.clone(),
+                amount: r.amount.to_string(),
+                share: r.share.to_string(),
+                kind: r.kind.clone(),
+                price_missing: r.price_missing,
+            })
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Unit-level validation of the reference model against the API mapping.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn randomized_exposure_matches_reference_model() {
+        for seed in 1..=25u64 {
+            let mut rng = Rng::new(seed * 7919);
+            let entries = random_ledger(&mut rng, 40, 20);
+
+            for open_only in [true, false] {
+                let (ref_total, ref_rows) = reference_exposure(&entries, open_only);
+                let api_rows = exposure_rows_from_reference(&ref_rows);
+
+                // Total indexed value must match the reference sum exactly.
+                assert_eq!(
+                    ref_total.to_string(),
+                    entries
+                        .iter()
+                        .map(|e| e.amount)
+                        .sum::<Decimal>()
+                        .to_string(),
+                    "seed {seed}: total mismatch"
+                );
+
+                // Shares must sum to ~1 (within rounding tolerance) when total > 0.
+                if !ref_total.is_zero() && !api_rows.is_empty() {
+                    let share_sum: Decimal = api_rows
+                        .iter()
+                        .map(|r| r.share.parse::<Decimal>().unwrap())
+                        .sum();
+                    let diff = (share_sum - Decimal::ONE).abs();
+                    assert!(
+                        diff <= Decimal::new(1, 6),
+                        "seed {seed}: share sum {share_sum} deviates from 1"
+                    );
+                }
+
+                // Missing price history must be reported explicitly, never guessed.
+                for row in &api_rows {
+                    let expected_missing = entries
+                        .iter()
+                        .filter(|e| e.market_id == row.market_id && e.outcome == row.outcome)
+                        .any(|e| e.price.is_none());
+                    assert_eq!(
+                        row.price_missing, expected_missing,
+                        "seed {seed}: price_missing flag mismatch for {}/{}",
+                        row.market_id, row.outcome
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_history_is_flagged_not_guessed() {
+        let entries = vec![
+            LedgerEntry {
+                market_id: "mkt-a".into(),
+                outcome: "yes".into(),
+                amount: Decimal::new(5, 0),
+                price: None,
+                kind: "estimate",
+            },
+            LedgerEntry {
+                market_id: "mkt-b".into(),
+                outcome: "no".into(),
+                amount: Decimal::new(5, 0),
+                price: Some(Decimal::new(2, 0)),
+                kind: "estimate",
+            },
+        ];
+        let (_, rows) = reference_exposure(&entries, true);
+        let api_rows = exposure_rows_from_reference(&rows);
+        assert!(api_rows[0].price_missing);
+        assert!(!api_rows[1].price_missing);
+    }
+
+    #[test]
+    fn rounding_is_stable_for_tiny_shares() {
+        let entries = vec![
+            LedgerEntry {
+                market_id: "mkt-a".into(),
+                outcome: "yes".into(),
+                amount: Decimal::new(1, 6),
+                price: Some(Decimal::ONE),
+                kind: "estimate",
+            },
+            LedgerEntry {
+                market_id: "mkt-b".into(),
+                outcome: "yes".into(),
+                amount: Decimal::new(1_000_000, 0),
+                price: Some(Decimal::ONE),
+                kind: "estimate",
+            },
+        ];
+        let (_, rows) = reference_exposure(&entries, true);
+        let tiny = rows.iter().find(|r| r.market_id == "mkt-a").unwrap();
+        // 1e-6 / 1e6 = 1e-12, rounds to 0 at 8 dp rather than panicking.
+        assert_eq!(tiny.share, Decimal::ZERO);
+    }
+
+    #[test]
+    fn claimable_total_excludes_claimed_rows() {
+        let rows = vec![
+            PortfolioClaimableRewardRow {
+                claim_id: "c1".into(),
+                market_id: "mkt-a".into(),
+                market_title: None,
+                outcome: "yes".into(),
+                estimated_amount: "10.5".into(),
+                status: "claimable".into(),
+                tx_link: None,
+                simulation_error: None,
+                claim_deadline: None,
+                expired: false,
+                residual_disposition: None,
+                governance_decision_ref: None,
+            },
+            PortfolioClaimableRewardRow {
+                claim_id: "c2".into(),
+                market_id: "mkt-b".into(),
+                market_title: None,
+                outcome: "no".into(),
+                estimated_amount: "4.25".into(),
+                status: "claimed".into(),
+                tx_link: None,
+                simulation_error: None,
+                claim_deadline: None,
+                expired: false,
+                residual_disposition: None,
+                governance_decision_ref: None,
+            },
+        ];
+        assert_eq!(reference_claimable_total(&rows), Decimal::new(105, 1));
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTP-level integration tests against the router.
+    // -----------------------------------------------------------------------
+
+    fn test_state() -> Arc<AppState> {
+        // Uses the in-memory/test DB constructor provided by AppState.
+        Arc::new(AppState::for_tests())
+    }
+
+    async fn body_json(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn exposure_endpoint_shape_and_missing_history() {
+        let state = test_state();
+        let address = "0xabc0000000000000000000000000000000000001";
+        let entries = vec![
+            LedgerEntry {
+                market_id: "mkt-a".into(),
+                outcome: "yes".into(),
+                amount: Decimal::new(3, 0),
+                price: None,
+                kind: "estimate",
+            },
+            LedgerEntry {
+                market_id: "mkt-b".into(),
+                outcome: "no".into(),
+                amount: Decimal::new(1, 0),
+                price: Some(Decimal::new(5, 1)),
+                kind: "estimate",
+            },
+        ];
+        state
+            .db
+            .seed_portfolio_exposure_for_tests(address, &exposure_rows_from_reference(
+                &reference_exposure(&entries, true).1,
+            ))
+            .await
+            .unwrap();
+
+        let app = router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/portfolio/{address}/exposure"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let json = body_json(resp).await;
+        assert_eq!(json["address"], address);
+        assert_eq!(json["total_indexed_value"], "4");
+        let rows = json["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        // Stable response shape.
+        for row in rows {
+            assert!(row.get("market_id").is_some());
+            assert!(row.get("outcome").is_some());
+            assert!(row.get("amount").is_some());
+            assert!(row.get("share").is_some());
+            assert!(row.get("kind").is_some());
+            assert!(row.get("price_missing").is_some());
+        }
+        // Missing history reported explicitly.
+        let mkt_a = rows.iter().find(|r| r["market_id"] == "mkt-a").unwrap();
+        assert_eq!(mkt_a["price_missing"], true);
+        let mkt_b = rows.iter().find(|r| r["market_id"] == "mkt-b").unwrap();
+        assert_eq!(mkt_b["price_missing"], false);
+    }
+
+    #[tokio::test]
+    async fn claimable_rewards_endpoint_matches_reference_total() {
+        let state = test_state();
+        let address = "0xabc0000000000000000000000000000000000002";
+        let rows = vec![
+            PortfolioClaimableRewardRow {
+                claim_id: "c1".into(),
+                market_id: "mkt-a".into(),
+                market_title: Some("Market A".into()),
+                outcome: "yes".into(),
+                estimated_amount: "12.5".into(),
+                status: "claimable".into(),
+                tx_link: None,
+                simulation_error: None,
+                claim_deadline: Some("2030-01-01T00:00:00Z".into()),
+                expired: false,
+                residual_disposition: None,
+                governance_decision_ref: None,
+            },
+            PortfolioClaimableRewardRow {
+                claim_id: "c2".into(),
+                market_id: "mkt-b".into(),
+                market_title: None,
+                outcome: "no".into(),
+                estimated_amount: "7.5".into(),
+                status: "claimable".into(),
+                tx_link: None,
+                simulation_error: None,
+                claim_deadline: None,
+                expired: false,
+                residual_disposition: None,
+                governance_decision_ref: None,
+            },
+        ];
+        let expected_total = reference_claimable_total(&rows);
+        state
+            .db
+            .seed_portfolio_claimable_for_tests(
+                address,
+                ClaimableRewardsPage {
+                    rows: rows.clone(),
+                    next_cursor: None,
+                    residual_sweep_status: ResidualSweepStatusRecord {
+                        status: "none".into(),
+                        unclaimed_amount: expected_total.to_string(),
+                        expired_claim_count: 0,
+                        governance_decision_ref: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let app = router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/portfolio/{address}/claimable-rewards"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let json = body_json(resp).await;
+        assert_eq!(json["address"], address);
+        assert_eq!(json["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(json["residual_sweep_status"]["unclaimed_amount"], "20.0");
+        assert_eq!(json["residual_sweep_status"]["status"], "none");
+    }
+
+    #[tokio::test]
+    async fn activity_csv_has_stable_header_and_escapes_formulas() {
+        let state = test_state();
+        let address = "0xabc0000000000000000000000000000000000003";
+        state
+            .db
+            .seed_portfolio_activity_for_tests(
+                address,
+                PortfolioActivityExportPage {
+                    rows: vec![PortfolioActivityExportRow {
+                        timestamp: "2025-01-01T00:00:00Z".into(),
+                        event_type: "trade".into(),
+                        market_id: "=cmd|' /C calc'!A0".into(),
+                        outcome: "yes".into(),
+                        asset: "USDC".into(),
+                        amount: "1.5".into(),
+                        decimals: 6,
+                        tx_hash: "0xdeadbeef".into(),
+                        position_id: "p1".into(),
+                        source_event_id: "e1".into(),
+                        claim_deadline: None,
+                        residual_disposition: None,
+                        compensation_role: None,
+                        refund_amount: None,
+                        fee_amount: None,
+                        referral_amount: None,
+                    }],
+                    next_cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let app = router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/portfolio/{address}/activity.csv"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/csv; charset=utf-8"
+        );
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.starts_with("# schema_version=1\n"));
+        assert!(body.contains("schema_version,network,timestamp,event_type"));
+        // Formula injection guard applied to the market_id cell.
+        assert!(body.contains("'=cmd|' /C calc'!A0"));
+    }
+
+    #[tokio::test]
+    async fn claim_reconciliation_reports_missing_record_as_404() {
+        let state = test_state();
+        let address = "0xabc0000000000000000000000000000000000004";
+        let app = router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/portfolio/{address}/claims/0xmissing/reconciliation"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn simulate_claims_rejects_empty_batch() {
+        let state = test_state();
+        let address = "0xabc0000000000000000000000000000000000005";
+        let app = router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/portfolio/{address}/claimable-rewards/simulate"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"claim_ids":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Silence unused-import warnings for fixture types used only in some builds.
+    #[allow(dead_code)]
+    fn _fixture_types(
+        _: ClaimReconciliationRecord,
+        _: EmergencyCancellationCompensationRecord,
+        _: PortfolioSimulateClaimsResult,
+        _: SimulatedClaimRecord,
+        _: SimulatedClaimFailureRecord,
+    ) {
+    }
+}

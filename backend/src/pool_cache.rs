@@ -384,4 +384,127 @@ mod tests {
         let cache = PoolCache::new();
         assert!(cache.negative_ttl() < POOL_CACHE_TTL);
     }
+
+    /// A cached entry whose snapshot is internally inconsistent with the pool
+    /// value (e.g. a truncated/partial write where the outcome stake list does
+    /// not line up with the pool's odds) must never be served as authoritative
+    /// data: the lookup falls back to a miss so the caller re-reads the
+    /// database.
+    #[test]
+    fn partial_entry_with_mismatched_snapshot_falls_back_to_miss() {
+        let cache = PoolCache::new();
+        let pool = sample_pool(11, "Partial Pool");
+        // Snapshot claims a different stake total than the pool value it is
+        // paired with, as would happen if only part of the entry was written.
+        let corrupted = PoolSnapshot {
+            total_stake: 999_999,
+            outcome_stakes: vec![],
+            fetched_at: Utc::now(),
+        };
+        cache.set_with_snapshot(11, pool, corrupted);
+
+        assert!(matches!(cache.get(11), CacheLookup::Miss));
+        assert!(cache.get_snapshot(11).is_none());
+    }
+
+    /// A snapshot whose per-outcome stakes do not match the pool's odds is
+    /// treated as corrupted even when the totals happen to agree.
+    #[test]
+    fn snapshot_with_wrong_outcome_count_falls_back_to_miss() {
+        let cache = PoolCache::new();
+        let pool = sample_pool(12, "Truncated Pool");
+        let corrupted = PoolSnapshot {
+            total_stake: pool.total_stake,
+            outcome_stakes: vec![500, 500],
+            fetched_at: Utc::now(),
+        };
+        cache.set_with_snapshot(12, pool, corrupted);
+
+        assert!(matches!(cache.get(12), CacheLookup::Miss));
+    }
+
+    /// A snapshot stamped far in the future (clock skew / version mismatch
+    /// between writers) is not trusted as fresh data.
+    #[test]
+    fn future_stamped_snapshot_is_not_served() {
+        let cache = PoolCache::new();
+        let pool = sample_pool(13, "Future Pool");
+        let skewed = PoolSnapshot::from_pool(&pool, Utc::now() + chrono::Duration::hours(1));
+        cache.set_with_snapshot(13, pool, skewed);
+
+        assert!(matches!(cache.get(13), CacheLookup::Miss));
+    }
+
+    /// A snapshot older than the cache TTL is never served, even if the
+    /// in-memory entry itself has not yet been evicted.
+    #[test]
+    fn stale_snapshot_falls_back_to_miss() {
+        let cache = PoolCache::new();
+        let pool = sample_pool(14, "Stale Pool");
+        let stale = PoolSnapshot::from_pool(&pool, Utc::now() - chrono::Duration::seconds(60));
+        cache.set_with_snapshot(14, pool, stale);
+
+        assert!(matches!(cache.get(14), CacheLookup::Miss));
+    }
+
+    /// After a corrupted entry is rejected, a subsequent authoritative write
+    /// from the database is served normally.
+    #[test]
+    fn corrupted_entry_is_replaced_by_authoritative_write() {
+        let cache = PoolCache::new();
+        let pool = sample_pool(15, "Recovered Pool");
+        let corrupted = PoolSnapshot {
+            total_stake: -1,
+            outcome_stakes: vec![],
+            fetched_at: Utc::now(),
+        };
+        cache.set_with_snapshot(15, pool.clone(), corrupted);
+        assert!(matches!(cache.get(15), CacheLookup::Miss));
+
+        cache.set(15, pool);
+        match cache.get(15) {
+            CacheLookup::Found(retrieved, snapshot) => {
+                assert_eq!(retrieved.name, "Recovered Pool");
+                assert_eq!(snapshot.total_stake, 1000);
+                assert_eq!(snapshot.outcome_stakes, vec![500]);
+            }
+            other => panic!("expected Found after recovery, got {other:?}"),
+        }
+    }
+
+    /// Rejecting a corrupted entry must not mutate or drop other healthy
+    /// entries, and must not turn a healthy entry into a negative one.
+    #[test]
+    fn corrupted_entry_does_not_affect_other_entries() {
+        let cache = PoolCache::new();
+        cache.set(20, sample_pool(20, "Healthy Pool"));
+        let pool = sample_pool(21, "Broken Pool");
+        let corrupted = PoolSnapshot {
+            total_stake: 0,
+            outcome_stakes: vec![],
+            fetched_at: Utc::now(),
+        };
+        cache.set_with_snapshot(21, pool, corrupted);
+
+        assert!(matches!(cache.get(21), CacheLookup::Miss));
+        assert!(matches!(cache.get(20), CacheLookup::Found(_, _)));
+    }
+
+    /// A negative entry must never be upgraded into a positive hit by a
+    /// corrupted write, and a corrupted positive entry must not be reported as
+    /// a confirmed not-found.
+    #[test]
+    fn corrupted_entry_is_not_reported_as_not_found() {
+        let cache = PoolCache::new();
+        let pool = sample_pool(22, "Corrupt Pool");
+        let corrupted = PoolSnapshot {
+            total_stake: 1,
+            outcome_stakes: vec![1, 2, 3],
+            fetched_at: Utc::now(),
+        };
+        cache.set_with_snapshot(22, pool, corrupted);
+
+        assert!(!matches!(cache.get(22), CacheLookup::NotFound));
+        assert!(matches!(cache.get(22), CacheLookup::Miss));
+    }
 }

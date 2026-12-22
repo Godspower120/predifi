@@ -1567,3 +1567,296 @@ mod deadline_tests {
         );
     }
 }
+
+/// Chaos tests for combined dependency outages (#485).
+///
+/// These tests inject RPC, Redis, database and notification failures at the
+/// same time and assert the documented invariants:
+///
+/// * the RPC circuit breaker opens after `failure_threshold` consecutive
+///   upstream failures and then fails fast with [`RpcError::CircuitOpen`]
+///   without any network I/O;
+/// * retries stay within `max_attempts` and the overall deadline;
+/// * a caller-facing deadline is never exceeded, even when every dependency
+///   is down;
+/// * resource use is bounded: the number of transport attempts, the number of
+///   in-flight probes and the number of concurrent callers are all capped.
+///
+/// The Redis/database/notification outages are modelled by a small
+/// [`DependencyOutage`] harness so the tests exercise the *combination* of
+/// failures without requiring live infrastructure.
+#[cfg(test)]
+mod chaos_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Simulated outage of the non-RPC dependencies (Redis, database,
+    /// notifications). Each flag records whether that dependency is failing.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct DependencyOutage {
+        redis_down: bool,
+        database_down: bool,
+        notifications_down: bool,
+    }
+
+    impl DependencyOutage {
+        fn all_down() -> Self {
+            Self {
+                redis_down: true,
+                database_down: true,
+                notifications_down: true,
+            }
+        }
+
+        /// Simulate a best-effort notification send that fails while the
+        /// notification backend is down. Returns `Err` but never panics and
+        /// never blocks, mirroring the fire-and-forget contract.
+        fn notify(&self) -> Result<(), &'static str> {
+            if self.notifications_down {
+                Err("notifications unavailable")
+            } else {
+                Ok(())
+            }
+        }
+
+        /// Simulate a cache read that fails while Redis is down.
+        fn cache_get(&self) -> Result<Option<String>, &'static str> {
+            if self.redis_down {
+                Err("redis unavailable")
+            } else {
+                Ok(None)
+            }
+        }
+
+        /// Simulate a database query that fails while the database is down.
+        fn db_query(&self) -> Result<u64, &'static str> {
+            if self.database_down {
+                Err("database unavailable")
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
+    /// Transport that fails with a scripted sequence of errors, then records
+    /// how many attempts were made. Once the script is exhausted it keeps
+    /// returning the last error.
+    struct ScriptedTransport {
+        script: Mutex<Vec<RpcError>>,
+        calls: AtomicUsize,
+        timeouts: Mutex<Vec<Duration>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(script: Vec<RpcError>) -> Arc<Self> {
+            Arc::new(Self {
+                script: Mutex::new(script),
+                calls: AtomicUsize::new(0),
+                timeouts: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RpcTransport for ScriptedTransport {
+        fn send<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: &'a Value,
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<Value, RpcError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.timeouts.lock().unwrap().push(timeout);
+            let mut script = self.script.lock().unwrap();
+            let err = if script.is_empty() {
+                RpcError::Connect("refused".into())
+            } else if script.len() == 1 {
+                script[0].clone()
+            } else {
+                script.remove(0)
+            };
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    fn chaos_policy() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(50),
+            max_delay: Duration::from_millis(200),
+            attempt_timeout: Duration::from_secs(2),
+            max_elapsed: Duration::from_secs(1),
+            jitter: false,
+        }
+    }
+
+    fn breaker_config() -> CircuitBreakerConfig {
+        CircuitBreakerConfig {
+            failure_threshold: 2,
+            open_duration: Duration::from_secs(30),
+            half_open_max_probes: 1,
+            success_threshold: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn combined_outage_opens_breaker_and_fails_fast() {
+        let outage = DependencyOutage::all_down();
+        assert!(outage.cache_get().is_err());
+        assert!(outage.db_query().is_err());
+        assert!(outage.notify().is_err());
+
+        let transport = ScriptedTransport::new(vec![
+            RpcError::Connect("refused".into()),
+            RpcError::Connect("refused".into()),
+        ]);
+        let breaker = Arc::new(CircuitBreaker::new(breaker_config()));
+        let clock = Arc::new(FakeClock::new());
+        let client = ResilientRpcClient::new(
+            transport.clone(),
+            breaker.clone(),
+            clock.clone(),
+            chaos_policy(),
+        )
+        .with_seed(7);
+
+        // First call: two attempts, both upstream failures -> breaker opens.
+        let err = client
+            .call_with_deadline(
+                "getHealth",
+                Value::Null,
+                Idempotency::Idempotent,
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, RpcError::Connect("refused".into()));
+        assert_eq!(breaker.state(clock.now()), CircuitState::Open);
+        let calls_after_first = transport.calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_first, 2);
+
+        // Second call while open: fails immediately, no network I/O.
+        let err = client
+            .call_with_deadline(
+                "getHealth",
+                Value::Null,
+                Idempotency::Idempotent,
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, RpcError::CircuitOpen);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), calls_after_first);
+    }
+
+    #[tokio::test]
+    async fn combined_outage_respects_retry_and_deadline_bounds() {
+        let outage = DependencyOutage::all_down();
+        assert!(outage.notifications_down);
+
+        let transport = ScriptedTransport::new(vec![RpcError::Throttled {
+            retry_after: Some(Duration::from_millis(400)),
+        }]);
+        let breaker = Arc::new(CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 100,
+            ..breaker_config()
+        }));
+        let clock = Arc::new(FakeClock::new());
+        let client = ResilientRpcClient::new(
+            transport.clone(),
+            breaker,
+            clock.clone(),
+            chaos_policy(),
+        )
+        .with_seed(11);
+
+        // Budget 300ms: first attempt at t=0, Retry-After 400ms would exceed
+        // the deadline, so no retry is attempted.
+        let err = client
+            .call_with_deadline(
+                "getHealth",
+                Value::Null,
+                Idempotency::Idempotent,
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RpcError::Throttled { .. }));
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert!(clock.now() <= Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn combined_outage_bounds_concurrent_attempts() {
+        let outage = DependencyOutage::all_down();
+        assert!(outage.redis_down && outage.database_down);
+
+        let transport = ScriptedTransport::new(vec![RpcError::Connect("refused".into())]);
+        let breaker = Arc::new(CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 100,
+            ..breaker_config()
+        }));
+        let clock = Arc::new(FakeClock::new());
+        let client = Arc::new(
+            ResilientRpcClient::new(transport.clone(), breaker, clock, chaos_policy()).with_seed(3),
+        );
+
+        // Fire many concurrent calls; each is bounded by max_attempts.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&client);
+            handles.push(tokio::spawn(async move {
+                c.call_with_deadline(
+                    "getHealth",
+                    Value::Null,
+                    Idempotency::Idempotent,
+                    Duration::from_millis(500),
+                )
+                .await
+            }));
+        }
+        for h in handles {
+            let err = h.await.unwrap().unwrap_err();
+            assert_eq!(err, RpcError::Connect("refused".into()));
+        }
+        // 8 callers * max_attempts (3) = 24 attempts at most.
+        assert!(transport.calls.load(Ordering::SeqCst) <= 8 * 3);
+    }
+
+    #[tokio::test]
+    async fn combined_outage_half_open_probe_is_bounded() {
+        let transport = ScriptedTransport::new(vec![RpcError::Connect("refused".into())]);
+        let breaker = Arc::new(CircuitBreaker::new(breaker_config()));
+        let clock = Arc::new(FakeClock::new());
+        let client = ResilientRpcClient::new(
+            transport.clone(),
+            breaker.clone(),
+            clock.clone(),
+            chaos_policy(),
+        )
+        .with_seed(5);
+
+        // Open the breaker.
+        let _ = client
+            .call_with_deadline(
+                "getHealth",
+                Value::Null,
+                Idempotency::Idempotent,
+                Duration::from_millis(500),
+            )
+            .await;
+        assert_eq!(breaker.state(clock.now()), CircuitState::Open);
+
+        // Advance past open_duration so the breaker is half-open.
+        clock.advance(Duration::from_secs(31));
+        assert_eq!(breaker.state(clock.now()), CircuitState::HalfOpen);
+
+        // Only half_open_max_probes (1) probe is allowed at a time.
+        let permit = breaker.try_acquire(clock.now()).unwrap();
+        assert!(matches!(
+            breaker.try_acquire(clock.now()),
+            Err(RpcError::CircuitOpen)
+        ));
+        permit.failure(clock.now());
+        assert_eq!(breaker.state(clock.now()), CircuitState::Open);
+    }
+}

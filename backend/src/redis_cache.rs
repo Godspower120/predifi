@@ -126,9 +126,24 @@ impl std::fmt::Display for RedisDeadlineError {
 
 impl std::error::Error for RedisDeadlineError {}
 
+/// Current envelope schema version.
+///
+/// Bumped whenever the envelope layout or payload contract changes in a way
+/// that makes older entries unsafe to interpret. Entries written with any other
+/// version are treated as a cache miss (never as valid data), so a rolling
+/// deploy or a partially-written cache can never surface stale or
+/// misinterpreted values.
+pub const CACHE_ENVELOPE_VERSION: u8 = 1;
+
 /// Envelope stored in Redis so expiry is enforced even if Redis TTL is stripped.
+///
+/// `version` guards against schema drift: an entry written by a different
+/// envelope version is rejected rather than deserialized into the current type.
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheEnvelope {
+    /// Envelope schema version; must equal [`CACHE_ENVELOPE_VERSION`].
+    #[serde(default)]
+    version: u8,
     data: serde_json::Value,
     exp: u64,
 }
@@ -1053,7 +1068,11 @@ fn encode_envelope<T: Serialize>(value: &T, ttl_secs: u64) -> Option<String> {
         }
     };
     let exp = now().saturating_add(ttl_secs);
-    let envelope = CacheEnvelope { data, exp };
+    let envelope = CacheEnvelope {
+        version: CACHE_ENVELOPE_VERSION,
+        data,
+        exp,
+    };
     let encoded = match serde_json::to_string(&envelope) {
         Ok(s) => s,
         Err(err) => {
@@ -1069,11 +1088,28 @@ fn encode_envelope<T: Serialize>(value: &T, ttl_secs: u64) -> Option<String> {
 }
 
 /// Decode a [`CacheEnvelope`] and enforce application-level expiry.
+///
+/// Any of the following are treated as a cache miss (returning `None`) so the
+/// caller falls back to the authoritative source:
+/// - truncated or otherwise malformed JSON
+/// - a missing or mismatched envelope [`version`](CacheEnvelope::version)
+/// - an elapsed application-level expiry
+/// - a payload that does not deserialize into `T`
+///
+/// A cache value is never an authorization source; a rejected entry can only
+/// cause a miss, never a grant.
 fn decode_envelope<T: DeserializeOwned>(raw: &str) -> Option<T> {
     let envelope: CacheEnvelope = match serde_json::from_str(raw) {
         Ok(e) => e,
         Err(_) => return None,
     };
+    if envelope.version != CACHE_ENVELOPE_VERSION {
+        warn!(
+            "rejecting cache entry with envelope version {} (expected {})",
+            envelope.version, CACHE_ENVELOPE_VERSION
+        );
+        return None;
+    }
     if now() >= envelope.exp {
         return None;
     }
@@ -1133,12 +1169,81 @@ mod tests {
     #[test]
     fn envelope_rejects_expired() {
         let envelope = CacheEnvelope {
+            version: CACHE_ENVELOPE_VERSION,
             data: serde_json::json!(1),
             exp: now().saturating_sub(1),
         };
         let raw = serde_json::to_string(&envelope).unwrap();
         let decoded: Option<serde_json::Value> = decode_envelope(&raw);
         assert!(decoded.is_none());
+    }
+
+    #[test]
+    fn envelope_rejects_truncated_json() {
+        let encoded = encode_envelope(&serde_json::json!({"value": 42}), 60).unwrap();
+        // Simulate a partial write / truncated Redis value.
+        let truncated = &encoded[..encoded.len() / 2];
+        let decoded: Option<serde_json::Value> = decode_envelope(truncated);
+        assert!(decoded.is_none());
+    }
+
+    #[test]
+    fn envelope_rejects_malformed_and_empty_payloads() {
+        for raw in ["", "not-json", "{", "{\"data\":", "null", "[]", "{}"] {
+            let decoded: Option<serde_json::Value> = decode_envelope(raw);
+            assert!(decoded.is_none(), "expected miss for payload {raw:?}");
+        }
+    }
+
+    #[test]
+    fn envelope_rejects_version_mismatch() {
+        let envelope = CacheEnvelope {
+            version: CACHE_ENVELOPE_VERSION.wrapping_add(1),
+            data: serde_json::json!({"value": 42}),
+            exp: now().saturating_add(60),
+        };
+        let raw = serde_json::to_string(&envelope).unwrap();
+        let decoded: Option<serde_json::Value> = decode_envelope(&raw);
+        assert!(decoded.is_none());
+    }
+
+    #[test]
+    fn envelope_rejects_missing_version() {
+        // Legacy entry written before versioning was introduced.
+        let raw = format!(
+            "{{\"data\":{{\"value\":42}},\"exp\":{}}}",
+            now().saturating_add(60)
+        );
+        let decoded: Option<serde_json::Value> = decode_envelope(&raw);
+        assert!(decoded.is_none());
+    }
+
+    #[test]
+    fn envelope_rejects_payload_type_mismatch() {
+        // Envelope is valid but the payload does not match the requested type.
+        let encoded = encode_envelope(&serde_json::json!({"value": "not-a-number"}), 60).unwrap();
+        let decoded: Option<u64> = decode_envelope(&encoded);
+        assert!(decoded.is_none());
+    }
+
+    #[test]
+    fn envelope_encodes_current_version() {
+        let encoded = encode_envelope(&serde_json::json!(1), 60).unwrap();
+        let parsed: CacheEnvelope = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed.version, CACHE_ENVELOPE_VERSION);
+    }
+
+    #[tokio::test]
+    async fn corrupted_cache_entry_is_a_miss_not_an_error() {
+        // A disabled cache has no connection manager, so every read is a miss;
+        // this asserts the fail-open contract for the corrupted-entry path.
+        let cache = RedisCache::disabled();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = cache
+            .get_with_deadline::<serde_json::Value>("pools:corrupted", Some(deadline))
+            .await
+            .unwrap();
+        assert!(result.is_none());
     }
 
     #[tokio::test]

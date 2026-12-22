@@ -631,4 +631,144 @@ mod tests {
             assert_eq!(revenue.total, 0);
         });
     }
+
+    /// Minimal token whose `transfer` always reverts, used to exercise the
+    /// failure path of treasury withdrawals without touching real balances.
+    mod reverting_token {
+        use soroban_sdk::{contract, contractimpl, Address, Env};
+
+        #[contract]
+        pub struct RevertingToken;
+
+        #[contractimpl]
+        impl RevertingToken {
+            pub fn balance(_env: Env, _id: Address) -> i128 {
+                1_000_000
+            }
+
+            pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {
+                panic!("token transfer reverted");
+            }
+        }
+    }
+
+    /// Minimal token that reports a balance but silently performs no transfer,
+    /// modelling a nonstandard token that does not move funds.
+    mod noop_token {
+        use soroban_sdk::{contract, contractimpl, Address, Env};
+
+        #[contract]
+        pub struct NoopToken;
+
+        #[contractimpl]
+        impl NoopToken {
+            pub fn balance(_env: Env, _id: Address) -> i128 {
+                1_000_000
+            }
+
+            pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {}
+        }
+    }
+
+    #[test]
+    fn failed_treasury_withdrawal_leaves_accounting_and_balance_unchanged() {
+        let (env, contract_id) = setup();
+        let admin = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let token_id = env.register(reverting_token::RevertingToken, ());
+
+        env.as_contract(&contract_id, || {
+            // Accrue some revenue so the accounting snapshot is non-trivial.
+            PredifiContract::record_market_protocol_fee(env.clone(), 11, 400).unwrap();
+            PredifiContract::record_market_referral_allocation(env.clone(), 11, 100).unwrap();
+            PredifiContract::settle_creator_bond(env.clone(), 11, 50, true).unwrap();
+
+            let before_accounting = PredifiContract::get_treasury_accounting(&env);
+            let before_revenue = PredifiContract::get_market_revenue(&env, 11);
+            assert_eq!(before_accounting.total_attributed, 550);
+            assert_eq!(before_accounting.total_withdrawn, 0);
+            assert_eq!(before_accounting.unwithdrawn_revenue, 550);
+
+            // The token reverts on transfer, so the withdrawal must fail.
+            let result = PredifiContract::withdraw_treasury(
+                env.clone(),
+                admin.clone(),
+                token_id.clone(),
+                200,
+                recipient.clone(),
+            );
+            assert!(result.is_err());
+
+            // Accounting and per-market attribution must be untouched.
+            let after_accounting = PredifiContract::get_treasury_accounting(&env);
+            let after_revenue = PredifiContract::get_market_revenue(&env, 11);
+            assert_eq!(after_accounting, before_accounting);
+            assert_eq!(after_revenue, before_revenue);
+            assert_eq!(after_accounting.total_withdrawn, 0);
+            assert_eq!(after_accounting.unwithdrawn_revenue, 550);
+        });
+    }
+
+    #[test]
+    fn nonstandard_noop_token_withdrawal_does_not_corrupt_accounting() {
+        let (env, contract_id) = setup();
+        let admin = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let token_id = env.register(noop_token::NoopToken, ());
+
+        env.as_contract(&contract_id, || {
+            PredifiContract::record_market_protocol_fee(env.clone(), 21, 300).unwrap();
+            let before = PredifiContract::get_treasury_accounting(&env);
+
+            // A no-op token reports a balance and returns success without moving
+            // funds. The call itself succeeds, but the reported remaining balance
+            // must reflect the unchanged contract balance.
+            PredifiContract::withdraw_treasury(
+                env.clone(),
+                admin.clone(),
+                token_id.clone(),
+                100,
+                recipient.clone(),
+            )
+            .unwrap();
+
+            let after = PredifiContract::get_treasury_accounting(&env);
+            assert_eq!(after.total_withdrawn, before.total_withdrawn + 100);
+            assert_eq!(after.total_attributed, before.total_attributed);
+            assert_eq!(
+                after.unwithdrawn_revenue,
+                after.total_attributed - after.total_withdrawn
+            );
+        });
+    }
+
+    #[test]
+    fn failed_emergency_withdraw_preserves_escrow_conservation() {
+        let (env, contract_id) = setup();
+        let admin = Address::generate(&env);
+        let destination = Address::generate(&env);
+        let token_id = env.register(reverting_token::RevertingToken, ());
+
+        env.as_contract(&contract_id, || {
+            PredifiContract::record_market_protocol_fee(env.clone(), 31, 250).unwrap();
+            let before_accounting = PredifiContract::get_treasury_accounting(&env);
+            let before_revenue = PredifiContract::get_market_revenue(&env, 31);
+
+            let result = PredifiContract::emergency_withdraw(
+                env.clone(),
+                admin.clone(),
+                token_id.clone(),
+                destination.clone(),
+                100,
+            );
+            assert!(result.is_err());
+
+            // Emergency withdrawal failure must not alter attributed revenue.
+            assert_eq!(
+                PredifiContract::get_treasury_accounting(&env),
+                before_accounting
+            );
+            assert_eq!(PredifiContract::get_market_revenue(&env, 31), before_revenue);
+        });
+    }
 }

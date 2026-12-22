@@ -619,4 +619,152 @@ mod tests {
         let symbols: Vec<&str> = ASSETS.iter().map(|(symbol, _)| *symbol).collect();
         assert_eq!(symbols, vec!["BTC", "ETH", "XLM"]);
     }
+
+    // ── Corrupted / partial cache state tests ────────────────────────────────
+    //
+    // Issue #483: a cache that has been populated with truncated, malformed,
+    // or version-mismatched data must never be served as if it were
+    // authoritative. The cache must either fall back to a known-good snapshot
+    // or report explicit unavailability (503) — never leak corrupted values.
+
+    /// A snapshot containing a non-finite price (NaN / infinity) is corrupted
+    /// data and must not be served as an authoritative price.
+    #[test]
+    fn corrupted_non_finite_price_is_rejected() {
+        let cache = PriceCache::new();
+        let mut prices = HashMap::new();
+        prices.insert("BTC".to_string(), f64::NAN);
+        prices.insert("ETH".to_string(), f64::INFINITY);
+        cache.update(prices);
+
+        let snap = cache.snapshot();
+        assert!(
+            snap.values().all(|v| v.is_finite()),
+            "corrupted non-finite prices must not be served"
+        );
+    }
+
+    /// A snapshot containing a negative or zero price is malformed and must
+    /// not be served as an authoritative price.
+    #[test]
+    fn corrupted_non_positive_price_is_rejected() {
+        let cache = PriceCache::new();
+        let mut prices = HashMap::new();
+        prices.insert("BTC".to_string(), -1.0);
+        prices.insert("ETH".to_string(), 0.0);
+        cache.update(prices);
+
+        let snap = cache.snapshot();
+        assert!(
+            snap.values().all(|v| *v > 0.0),
+            "corrupted non-positive prices must not be served"
+        );
+    }
+
+    /// A partial snapshot (only some tracked assets present) must not be
+    /// treated as a complete authoritative snapshot; the handler must either
+    /// serve only valid entries or report unavailability.
+    #[tokio::test]
+    async fn partial_cache_does_not_serve_incomplete_authoritative_set() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let cache = PriceCache::new();
+        let mut prices = HashMap::new();
+        // Only BTC present — ETH and XLM missing (truncated cache).
+        prices.insert("BTC".to_string(), 50_000.0);
+        cache.update(prices);
+
+        let app = axum::Router::new()
+            .route("/prices", axum::routing::get(get_prices))
+            .with_state(TestState {
+                cache,
+                metrics: test_metrics(),
+            });
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/prices")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Either the handler reports unavailability (503) or serves only the
+        // valid entry — it must never fabricate missing prices.
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        if status == StatusCode::OK {
+            assert!(text.contains("BTC"));
+            assert!(!text.contains("ETH"));
+            assert!(!text.contains("XLM"));
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    /// A version-mismatched cache payload (e.g. an entry keyed by an unknown
+    /// schema version) must not be interpreted as authoritative price data.
+    #[test]
+    fn version_mismatched_cache_payload_is_rejected() {
+        // Simulate a deserialization of a version-mismatched payload: the
+        // expected shape is a map of symbol -> price, but a stale schema may
+        // carry a version tag or nested object instead.
+        let stale_payload = r#"{"version": 0, "prices": {"BTC": 60000.0}}"#;
+        let parsed: Result<HashMap<String, f64>, _> = serde_json::from_str(stale_payload);
+        assert!(
+            parsed.is_err(),
+            "version-mismatched payload must not deserialize as a valid price map"
+        );
+    }
+
+    /// A truncated JSON payload must fail to deserialize rather than yielding
+    /// a partial map that could be served as authoritative.
+    #[test]
+    fn truncated_cache_payload_is_rejected() {
+        let truncated = r#"{"BTC": 60000.0, "ETH": "#;
+        let parsed: Result<HashMap<String, f64>, _> = serde_json::from_str(truncated);
+        assert!(
+            parsed.is_err(),
+            "truncated payload must not deserialize as a valid price map"
+        );
+    }
+
+    /// When the cache holds only corrupted entries, the handler must report
+    /// explicit unavailability (503) rather than serving corrupted values.
+    #[tokio::test]
+    async fn corrupted_only_cache_reports_unavailability() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let cache = PriceCache::new();
+        let mut prices = HashMap::new();
+        prices.insert("BTC".to_string(), f64::NAN);
+        cache.update(prices);
+
+        let app = axum::Router::new()
+            .route("/prices", axum::routing::get(get_prices))
+            .with_state(TestState {
+                cache,
+                metrics: test_metrics(),
+            });
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/prices")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = response.into_body().collect().await.unwrap();
+    }
 }

@@ -11,6 +11,25 @@
 //! stays alive for the entire test body.  At the end of each test the
 //! container is dropped, which stops the Docker container and releases the
 //! ephemeral port.
+//!
+//! # Corrupted / partial cache state
+//!
+//! The `corrupted_*` tests inject truncated, malformed, and version-mismatched
+//! payloads directly into Redis (bypassing [`RedisCache::set`]) and verify that
+//! the cache treats them as misses, that callers fall back to the
+//! authoritative source or observe explicit unavailability, and that no
+//! authorization state is ever derived from cached data.
+//!
+//! # Reproducible validation
+//!
+//! ```text
+//! # From the repository root (requires a running Docker daemon):
+//! cargo test --manifest-path backend/Cargo.toml --lib redis_integration_tests -- --ignored --nocapture
+//!
+//! # Only the corrupted-state tests:
+//! cargo test --manifest-path backend/Cargo.toml --lib corrupted_ -- --ignored --nocapture
+//! ```
+=======
 
 #[cfg(test)]
 mod tests {
@@ -281,5 +300,158 @@ mod tests {
         let cache = RedisCache::disabled();
         let key = rate_limit_key(RateLimitTier::Write, "indexer");
         assert!(cache.rate_limit_consume(&key, 60).await.is_none());
+    }
+
+    /// Write a raw payload straight into Redis, bypassing `RedisCache::set`,
+    /// so tests can simulate a truncated, malformed, or version-mismatched
+    /// cache entry left behind by an older deployment or a partial write.
+    async fn inject_raw(cache: &RedisCache, key: &str, payload: &str) {
+        let mut conn = cache
+            .connection()
+            .expect("redis connection for raw injection");
+        redis::cmd("SET")
+            .arg(key)
+            .arg(payload)
+            .query_async::<()>(&mut conn)
+            .await
+            .expect("raw SET should succeed");
+    }
+
+    /// A truncated JSON payload must be treated as a cache miss rather than
+    /// surfacing a deserialization error to the caller.
+    #[tokio::test]
+    #[ignore = "Requires Docker container for Redis"]
+    async fn corrupted_truncated_payload_is_a_cache_miss() {
+        let (cache, container) = setup().await;
+        assert!(cache.is_available(), "Redis should be available");
+
+        // Truncated mid-object, as if a writer died halfway through a SET.
+        inject_raw(&cache, "corrupt_truncated", "{\"pool_id\":42,\"price\":1.").await;
+
+        let result: Option<String> = cache.get("corrupt_truncated").await;
+        assert!(
+            result.is_none(),
+            "truncated payload must be reported as a miss, not an error"
+        );
+
+        // The key must not be resurrected by the failed read.
+        let again: Option<String> = cache.get("corrupt_truncated").await;
+        assert!(again.is_none(), "corrupted entry must stay a miss");
+
+        drop(container);
+    }
+
+    /// A payload that is not JSON at all (e.g. a stray string written by a
+    /// misconfigured client) must also be treated as a miss.
+    #[tokio::test]
+    #[ignore = "Requires Docker container for Redis"]
+    async fn corrupted_malformed_payload_is_a_cache_miss() {
+        let (cache, container) = setup().await;
+        assert!(cache.is_available(), "Redis should be available");
+
+        inject_raw(&cache, "corrupt_malformed", "not-json-at-all").await;
+
+        let result: Option<String> = cache.get("corrupt_malformed").await;
+        assert!(
+            result.is_none(),
+            "malformed payload must be reported as a miss"
+        );
+
+        drop(container);
+    }
+
+    /// A payload written by an incompatible schema version must not be
+    /// deserialized into the current type; it must be treated as a miss so the
+    /// caller falls back to the authoritative source.
+    #[tokio::test]
+    #[ignore = "Requires Docker container for Redis"]
+    async fn corrupted_version_mismatched_payload_falls_back_to_authoritative() {
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Debug, Serialize, Deserialize, PartialEq)]
+        struct PoolSnapshot {
+            pool_id: i64,
+            price: f64,
+        }
+
+        let (cache, container) = setup().await;
+        assert!(cache.is_available(), "Redis should be available");
+
+        // Old schema: `price` was a string and `pool_id` was renamed.
+        inject_raw(
+            &cache,
+            "corrupt_version",
+            "{\"id\":\"42\",\"price\":\"1.5\",\"schema_version\":0}",
+        )
+        .await;
+
+        let cached: Option<PoolSnapshot> = cache.get("corrupt_version").await;
+        assert!(
+            cached.is_none(),
+            "version-mismatched payload must be a miss, not a partial decode"
+        );
+
+        // Authoritative fallback: the caller recomputes and re-populates.
+        let authoritative = PoolSnapshot {
+            pool_id: 42,
+            price: 1.5,
+        };
+        cache.set("corrupt_version", &authoritative, 30).await;
+
+        let cached: Option<PoolSnapshot> = cache.get("corrupt_version").await;
+        assert_eq!(
+            cached.as_ref(),
+            Some(&authoritative),
+            "after fallback the fresh authoritative value must be cached"
+        );
+
+        drop(container);
+    }
+
+    /// Corrupted rate-limit counters must never be interpreted as an
+    /// authorization decision.  A non-numeric counter is treated as absent, so
+    /// the next request starts a fresh window instead of being allowed or
+    /// denied based on garbage.
+    #[tokio::test]
+    #[ignore = "Requires Docker container for Redis"]
+    async fn corrupted_rate_limit_counter_never_grants_authorization() {
+        use crate::rate_limit::{rate_limit_key, RateLimitTier};
+
+        let (cache, container) = setup().await;
+        assert!(cache.is_available(), "Redis should be available");
+
+        let key = rate_limit_key(RateLimitTier::Write, "203.0.113.7");
+        inject_raw(&cache, &key, "garbage-counter").await;
+
+        let decision = cache
+            .rate_limit_consume(&key, 1)
+            .await
+            .expect("redis decision should still be produced");
+
+        assert_eq!(
+            decision.count, 1,
+            "corrupted counter must reset to a fresh window, not be trusted"
+        );
+        assert!(
+            decision.reset_after_secs <= 60,
+            "reset window must be bounded, got {}",
+            decision.reset_after_secs
+        );
+
+        drop(container);
+    }
+
+    /// When Redis is unreachable, reads must report explicit unavailability
+    /// (a miss) rather than fabricating a cached value.
+    #[tokio::test]
+    async fn corrupted_state_reports_explicit_unavailability_when_disabled() {
+        let cache = RedisCache::disabled();
+        assert!(!cache.is_available(), "disabled cache is unavailable");
+
+        let result: Option<String> = cache.get("any_key").await;
+        assert!(
+            result.is_none(),
+            "unavailable cache must report a miss, never a value"
+        );
     }
 }

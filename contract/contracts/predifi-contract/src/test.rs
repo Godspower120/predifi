@@ -157,6 +157,114 @@ mod rogue_token {
     }
 }
 
+/// A configurable SEP-41-style token used to exercise nonstandard transfer
+/// behaviour (reverts, silent short transfers, re-entrancy) across the
+/// settlement paths of the contract.
+///
+/// Behaviour is selected through `set_mode`:
+///   0 = normal transfer
+///   1 = revert (panic) on every transfer
+///   2 = silently transfer only half of the requested amount
+///   3 = re-enter `claim_winnings` during the outbound transfer
+///   4 = re-enter `claim_refund` during the outbound transfer
+///   5 = re-enter `withdraw_treasury` during the outbound transfer
+mod mock_token {
+    use crate::PredifiContractClient;
+    use soroban_sdk::{contract, contractimpl, Address, Env, String};
+
+    const KEY_TARGET: u32 = 0;
+    const KEY_CALLER: u32 = 1;
+    const KEY_POOL: u32 = 2;
+    const KEY_MODE: u32 = 3;
+
+    #[contract]
+    pub struct MockToken;
+
+    #[contractimpl]
+    impl MockToken {
+        pub fn set_mode(env: Env, mode: u32) {
+            env.storage().instance().set(&KEY_MODE, &mode);
+        }
+
+        pub fn set_reentry(
+            env: Env,
+            target: Address,
+            caller: Address,
+            pool_id: u64,
+            mode: u32,
+        ) {
+            env.storage().instance().set(&KEY_TARGET, &target);
+            env.storage().instance().set(&KEY_CALLER, &caller);
+            env.storage().instance().set(&KEY_POOL, &pool_id);
+            env.storage().instance().set(&KEY_MODE, &mode);
+        }
+
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let key = (b"bal".as_slice(), to);
+            let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage().persistent().set(&key, &(current + amount));
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            let key = (b"bal".as_slice(), id);
+            env.storage().persistent().get(&key).unwrap_or(0)
+        }
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            let mode: u32 = env.storage().instance().get(&KEY_MODE).unwrap_or(0);
+
+            if mode == 1 {
+                panic!("mock token: transfer reverted");
+            }
+
+            let from_key = (b"bal".as_slice(), from.clone());
+            let to_key = (b"bal".as_slice(), to.clone());
+            let from_bal: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
+            let to_bal: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
+
+            let moved = if mode == 2 { amount / 2 } else { amount };
+            if from_bal < moved {
+                panic!("mock token: insufficient balance");
+            }
+            env.storage()
+                .persistent()
+                .set(&from_key, &(from_bal - moved));
+            env.storage().persistent().set(&to_key, &(to_bal + moved));
+
+            if mode == 3 {
+                let target: Address = env.storage().instance().get(&KEY_TARGET).unwrap();
+                let caller: Address = env.storage().instance().get(&KEY_CALLER).unwrap();
+                let pool_id: u64 = env.storage().instance().get(&KEY_POOL).unwrap();
+                let client = PredifiContractClient::new(&env, &target);
+                client.claim_winnings(&caller, &pool_id);
+            } else if mode == 4 {
+                let target: Address = env.storage().instance().get(&KEY_TARGET).unwrap();
+                let caller: Address = env.storage().instance().get(&KEY_CALLER).unwrap();
+                let pool_id: u64 = env.storage().instance().get(&KEY_POOL).unwrap();
+                let client = PredifiContractClient::new(&env, &target);
+                client.claim_refund(&caller, &pool_id);
+            } else if mode == 5 {
+                let target: Address = env.storage().instance().get(&KEY_TARGET).unwrap();
+                let caller: Address = env.storage().instance().get(&KEY_CALLER).unwrap();
+                let client = PredifiContractClient::new(&env, &target);
+                client.withdraw_treasury(&caller);
+            }
+        }
+
+        pub fn decimals(_env: Env) -> u32 {
+            7u32
+        }
+
+        pub fn name(env: Env) -> String {
+            String::from_str(&env, "MockToken")
+        }
+
+        pub fn symbol(env: Env) -> String {
+            String::from_str(&env, "MKT")
+        }
+    }
+}
+
 pub(crate) const ROLE_ADMIN: u32 = 0; // i am testing this
 pub(crate) const ROLE_OPERATOR: u32 = 1; // i am testing this the second one
 const ROLE_ORACLE: u32 = 3;

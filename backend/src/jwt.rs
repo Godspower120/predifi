@@ -113,6 +113,10 @@ pub enum JwtVerifyError {
     TokenStoreUnavailable,
     /// The token could not be decoded.
     Decode(String),
+    /// The token's bound action does not match the expected action.
+    ActionMismatch,
+    /// The token's bound nonce context has expired.
+    NonceExpired,
 }
 
 impl std::fmt::Display for JwtVerifyError {
@@ -129,6 +133,8 @@ impl std::fmt::Display for JwtVerifyError {
                 write!(f, "token store unavailable; cannot rotate refresh tokens")
             }
             Self::Decode(message) => write!(f, "failed to decode JWT: {message}"),
+            Self::ActionMismatch => write!(f, "JWT action binding does not match"),
+            Self::NonceExpired => write!(f, "JWT nonce context has expired"),
         }
     }
 }
@@ -179,6 +185,112 @@ pub struct PredifiClaims {
     /// `moderation:hide_content`. Empty when no step-up proof is present.
     #[serde(default)]
     pub step_up_action: String,
+    /// Standardized signed-message domain action this token is bound to
+    /// (for example `auth:login` or `moderation:hide_content`). Empty when
+    /// the token is not bound to a specific action.
+    #[serde(default)]
+    pub action: String,
+    /// Single-use nonce bound to this token's signed-message domain. Empty
+    /// when the token carries no nonce binding.
+    #[serde(default)]
+    pub nonce: String,
+    /// Unix timestamp (seconds) after which the bound nonce is no longer
+    /// valid. `0` when the token carries no nonce binding.
+    #[serde(default)]
+    pub nonce_exp: u64,
+}
+
+/// Domain-separation context for signed-message flows.
+///
+/// Every signed message (JWT or wallet signature) must be bound to the
+/// network, action, wallet identity, and expiry it was issued for so that a
+/// signature produced for one context cannot be replayed in another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedMessageDomain {
+    /// Stellar network the signature is valid on (`testnet`, `futurenet`, `public`).
+    pub network: String,
+    /// Action the signature authorizes (for example `auth:login`).
+    pub action: String,
+    /// Wallet address the signature is bound to.
+    pub wallet: String,
+    /// Unix timestamp (seconds) after which the signature is invalid.
+    pub expires_at: u64,
+    /// Single-use nonce bound to the signature.
+    pub nonce: String,
+}
+
+impl SignedMessageDomain {
+    /// Build a domain context bound to the currently configured network.
+    pub fn new(action: &str, wallet: &str, expires_at: u64, nonce: &str) -> Self {
+        Self {
+            network: configured_stellar_network(),
+            action: action.to_string(),
+            wallet: wallet.to_string(),
+            expires_at,
+            nonce: nonce.to_string(),
+        }
+    }
+
+    /// Returns true when this domain context is still valid at `now`.
+    pub fn is_fresh(&self, now: u64) -> bool {
+        self.expires_at != 0 && now <= self.expires_at
+    }
+}
+
+/// Errors returned when a signed-message domain context fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignedMessageDomainError {
+    /// The signature was produced for a different network.
+    NetworkMismatch,
+    /// The signature was produced for a different action.
+    ActionMismatch,
+    /// The signature was produced for a different wallet identity.
+    WalletMismatch,
+    /// The signature's expiry has passed.
+    Expired,
+    /// The nonce binding is missing or invalid.
+    InvalidNonce,
+}
+
+impl std::fmt::Display for SignedMessageDomainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NetworkMismatch => write!(f, "signed message network does not match"),
+            Self::ActionMismatch => write!(f, "signed message action does not match"),
+            Self::WalletMismatch => write!(f, "signed message wallet does not match"),
+            Self::Expired => write!(f, "signed message has expired"),
+            Self::InvalidNonce => write!(f, "signed message nonce is missing or invalid"),
+        }
+    }
+}
+
+impl std::error::Error for SignedMessageDomainError {}
+
+/// Validate that a signed-message domain context matches the expected
+/// network, action, wallet, and is unexpired at `now`.
+pub fn validate_signed_message_domain(
+    domain: &SignedMessageDomain,
+    expected_network: &str,
+    expected_action: &str,
+    expected_wallet: &str,
+    now: u64,
+) -> Result<(), SignedMessageDomainError> {
+    if domain.network != expected_network {
+        return Err(SignedMessageDomainError::NetworkMismatch);
+    }
+    if domain.action != expected_action {
+        return Err(SignedMessageDomainError::ActionMismatch);
+    }
+    if domain.wallet != expected_wallet {
+        return Err(SignedMessageDomainError::WalletMismatch);
+    }
+    if domain.nonce.is_empty() {
+        return Err(SignedMessageDomainError::InvalidNonce);
+    }
+    if !domain.is_fresh(now) {
+        return Err(SignedMessageDomainError::Expired);
+    }
+    Ok(())
 }
 
 fn default_token_type() -> String {
@@ -308,6 +420,18 @@ pub fn verify_jwt_token(token: &str, secret: &str) -> Result<PredifiClaims, JwtV
     }
     claims.sub = wallet;
 
+    // A token carrying a nonce binding must not be accepted after the nonce
+    // context expires, even if the token's own `exp` is still in the future.
+    if !claims.nonce.is_empty() && claims.nonce_exp != 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now > claims.nonce_exp.saturating_add(JWT_EXP_LEEWAY_SECS) {
+            return Err(JwtVerifyError::NonceExpired);
+        }
+    }
+
     Ok(claims)
 }
 
@@ -343,6 +467,32 @@ pub fn verify_jwt_token_strict(
 
     if claims.key_version != current_key_version {
         return Err(JwtVerifyError::KeyVersionMismatch);
+    }
+
+    Ok(claims)
+}
+
+/// Verify a JWT and additionally require that it is bound to `expected_action`
+/// and that its nonce context (when present) has not expired at `now`.
+///
+/// Tokens issued without an action binding are rejected, preventing a token
+/// minted for one signed-message flow from being replayed in another.
+pub fn verify_jwt_token_for_action(
+    token: &str,
+    secret: &str,
+    expected_type: &str,
+    current_key_version: u64,
+    expected_action: &str,
+    now: u64,
+) -> Result<PredifiClaims, JwtVerifyError> {
+    let claims = verify_jwt_token_strict(token, secret, expected_type, current_key_version)?;
+
+    if expected_action.is_empty() || claims.action != expected_action {
+        return Err(JwtVerifyError::ActionMismatch);
+    }
+
+    if !claims.nonce.is_empty() && claims.nonce_exp != 0 && now > claims.nonce_exp {
+        return Err(JwtVerifyError::NonceExpired);
     }
 
     Ok(claims)
@@ -402,6 +552,57 @@ pub fn sign_jwt_with_token_version(
         tv: token_version,
         step_up_at: 0,
         step_up_action: String::new(),
+        action: String::new(),
+        nonce: String::new(),
+        nonce_exp: 0,
+    };
+
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Sign a JWT bound to a standardized signed-message domain context.
+///
+/// The resulting token carries the domain's `network`, `action`, wallet
+/// identity (`sub`), and nonce/expiry binding so that it cannot be replayed
+/// across networks, actions, or after expiry.
+pub fn sign_jwt_with_domain(
+    domain: &SignedMessageDomain,
+    secret: &str,
+    now_unix: u64,
+    token_type: &str,
+    key_version: u64,
+    token_version: u64,
+) -> Result<String, String> {
+    verify_jwt_secret(secret).map_err(|e| e.to_string())?;
+
+    let expiry_secs = if token_type == "refresh" {
+        JWT_REFRESH_TOKEN_EXPIRY_SECS
+    } else {
+        JWT_ACCESS_TOKEN_EXPIRY_SECS
+    };
+
+    let claims = PredifiClaims {
+        iss: JWT_ISSUER.to_string(),
+        aud: JWT_AUDIENCE.to_string(),
+        chain: "stellar".to_string(),
+        network: domain.network.clone(),
+        sub: domain.wallet.clone(),
+        exp: now_unix.saturating_add(expiry_secs),
+        iat: now_unix,
+        jti: uuid::Uuid::new_v4().to_string(),
+        token_type: token_type.to_string(),
+        key_version,
+        tv: token_version,
+        step_up_at: 0,
+        step_up_action: String::new(),
+        action: domain.action.clone(),
+        nonce: domain.nonce.clone(),
+        nonce_exp: domain.expires_at,
     };
 
     encode(
@@ -437,5 +638,211 @@ fn map_decode_error(error: jsonwebtoken::errors::Error) -> JwtVerifyError {
     match error.kind() {
         jsonwebtoken::errors::ErrorKind::ExpiredSignature => JwtVerifyError::Expired,
         _ => JwtVerifyError::InvalidSignature,
+    }
+}
+
+#[cfg(test)]
+mod signed_message_domain_tests {
+    use super::*;
+
+    const TEST_SECRET: &str = "test-secret-value-for-jwt-signing-tests-only-0123456789";
+
+    fn wallet() -> String {
+        TEST_WALLET.to_string()
+    }
+
+    #[test]
+    fn domain_validation_accepts_matching_context() {
+        let domain = SignedMessageDomain {
+            network: "testnet".to_string(),
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_000,
+            nonce: "nonce-1".to_string(),
+        };
+        assert!(validate_signed_message_domain(
+            &domain,
+            "testnet",
+            "auth:login",
+            &wallet(),
+            1_000
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn domain_validation_rejects_cross_network_replay() {
+        let domain = SignedMessageDomain {
+            network: "testnet".to_string(),
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_000,
+            nonce: "nonce-1".to_string(),
+        };
+        assert_eq!(
+            validate_signed_message_domain(&domain, "public", "auth:login", &wallet(), 500),
+            Err(SignedMessageDomainError::NetworkMismatch)
+        );
+    }
+
+    #[test]
+    fn domain_validation_rejects_cross_action_replay() {
+        let domain = SignedMessageDomain {
+            network: "testnet".to_string(),
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_000,
+            nonce: "nonce-1".to_string(),
+        };
+        assert_eq!(
+            validate_signed_message_domain(
+                &domain,
+                "testnet",
+                "moderation:hide_content",
+                &wallet(),
+                500
+            ),
+            Err(SignedMessageDomainError::ActionMismatch)
+        );
+    }
+
+    #[test]
+    fn domain_validation_rejects_wallet_mismatch() {
+        let domain = SignedMessageDomain {
+            network: "testnet".to_string(),
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_000,
+            nonce: "nonce-1".to_string(),
+        };
+        let other = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
+        assert_eq!(
+            validate_signed_message_domain(&domain, "testnet", "auth:login", other, 500),
+            Err(SignedMessageDomainError::WalletMismatch)
+        );
+    }
+
+    #[test]
+    fn domain_validation_rejects_expired_and_missing_nonce() {
+        let expired = SignedMessageDomain {
+            network: "testnet".to_string(),
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_000,
+            nonce: "nonce-1".to_string(),
+        };
+        assert_eq!(
+            validate_signed_message_domain(&expired, "testnet", "auth:login", &wallet(), 1_001),
+            Err(SignedMessageDomainError::Expired)
+        );
+
+        let no_nonce = SignedMessageDomain {
+            nonce: String::new(),
+            ..expired
+        };
+        assert_eq!(
+            validate_signed_message_domain(&no_nonce, "testnet", "auth:login", &wallet(), 500),
+            Err(SignedMessageDomainError::InvalidNonce)
+        );
+    }
+
+    #[test]
+    fn domain_bound_jwt_round_trips_and_rejects_wrong_action() {
+        let network = configured_stellar_network();
+        let domain = SignedMessageDomain {
+            network: network.clone(),
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_800_000_500,
+            nonce: "nonce-abc".to_string(),
+        };
+        let token = sign_jwt_with_domain(&domain, TEST_SECRET, 1_800_000_000, "access", 0, 0)
+            .expect("signing must succeed");
+
+        let claims = verify_jwt_token_for_action(
+            &token,
+            TEST_SECRET,
+            "access",
+            0,
+            "auth:login",
+            1_800_000_100,
+        )
+        .expect("matching action must verify");
+        assert_eq!(claims.action, "auth:login");
+        assert_eq!(claims.nonce, "nonce-abc");
+        assert_eq!(claims.network, network);
+
+        assert_eq!(
+            verify_jwt_token_for_action(
+                &token,
+                TEST_SECRET,
+                "access",
+                0,
+                "moderation:hide_content",
+                1_800_000_100,
+            ),
+            Err(JwtVerifyError::ActionMismatch)
+        );
+    }
+
+    #[test]
+    fn domain_bound_jwt_rejects_expired_nonce_context() {
+        let network = configured_stellar_network();
+        let domain = SignedMessageDomain {
+            network,
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_800_000_100,
+            nonce: "nonce-abc".to_string(),
+        };
+        let token = sign_jwt_with_domain(&domain, TEST_SECRET, 1_800_000_000, "access", 0, 0)
+            .expect("signing must succeed");
+
+        // Exactly at the boundary the nonce is still valid.
+        assert!(verify_jwt_token_for_action(
+            &token,
+            TEST_SECRET,
+            "access",
+            0,
+            "auth:login",
+            1_800_000_100,
+        )
+        .is_ok());
+
+        // One second past the boundary it is rejected.
+        assert_eq!(
+            verify_jwt_token_for_action(
+                &token,
+                TEST_SECRET,
+                "access",
+                0,
+                "auth:login",
+                1_800_000_101,
+            ),
+            Err(JwtVerifyError::NonceExpired)
+        );
+    }
+
+    #[test]
+    fn domain_bound_jwt_rejects_cross_network_token() {
+        let other_network = if configured_stellar_network() == "testnet" {
+            "public"
+        } else {
+            "testnet"
+        };
+        let domain = SignedMessageDomain {
+            network: other_network.to_string(),
+            action: "auth:login".to_string(),
+            wallet: wallet(),
+            expires_at: 1_800_000_500,
+            nonce: "nonce-abc".to_string(),
+        };
+        let token = sign_jwt_with_domain(&domain, TEST_SECRET, 1_800_000_000, "access", 0, 0)
+            .expect("signing must succeed");
+
+        assert!(matches!(
+            verify_jwt_token(&token, TEST_SECRET),
+            Err(JwtVerifyError::Decode(_))
+        ));
     }
 }

@@ -272,6 +272,87 @@ pub struct ResumptionPlan {
     pub summary: String,
 }
 
+// ── Volume-Aware Migration Budget Types ───────────────────────────────────────
+
+/// Operational budgets that a migration plan must stay within when applied to
+/// representative data volumes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MigrationBudget {
+    /// Maximum estimated lock duration (milliseconds) on the largest targeted table.
+    pub max_lock_ms: u64,
+    /// Maximum estimated additional disk usage (bytes) for the migration.
+    pub max_disk_bytes: i64,
+    /// Maximum acceptable replica lag (milliseconds) after the migration.
+    pub max_replica_lag_ms: u64,
+    /// Whether a rollback path must be available (reversible SQL or documented manual path).
+    pub require_rollback_path: bool,
+}
+
+impl Default for MigrationBudget {
+    fn default() -> Self {
+        Self {
+            max_lock_ms: 5_000,
+            max_disk_bytes: 512 * 1024 * 1024,
+            max_replica_lag_ms: 10_000,
+            require_rollback_path: true,
+        }
+    }
+}
+
+/// Representative data volume used to estimate migration impact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeProfile {
+    /// Table name → representative row count.
+    pub row_counts: HashMap<String, i64>,
+    /// Average row width in bytes (used for disk growth estimates).
+    pub avg_row_bytes: i64,
+    /// Observed write throughput (rows/second) used for lock duration estimates.
+    pub write_rows_per_second: i64,
+    /// Observed replication apply throughput (bytes/second) used for lag estimates.
+    pub replica_apply_bytes_per_second: i64,
+}
+
+impl Default for VolumeProfile {
+    fn default() -> Self {
+        Self {
+            row_counts: HashMap::new(),
+            avg_row_bytes: 128,
+            write_rows_per_second: 1_000,
+            replica_apply_bytes_per_second: 50 * 1024 * 1024,
+        }
+    }
+}
+
+/// Estimated or measured impact of a single migration against a volume profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationImpactEstimate {
+    pub migration_name: String,
+    pub version: i64,
+    pub estimated_lock_ms: u64,
+    pub estimated_disk_bytes: i64,
+    pub estimated_replica_lag_ms: u64,
+    pub rollback_feasible: bool,
+}
+
+/// A single budget violation detected for a migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetViolation {
+    pub migration_name: String,
+    pub version: i64,
+    pub dimension: String,
+    pub observed: String,
+    pub budget: String,
+}
+
+/// Structured pass/fail result of evaluating migrations against a budget.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationBudgetReport {
+    pub estimates: Vec<MigrationImpactEstimate>,
+    pub violations: Vec<BudgetViolation>,
+    pub passed: bool,
+    pub summary: String,
+}
+
 // ── Schema Diff and Compatibility Types ───────────────────────────────────────
 
 /// A single column descriptor extracted from `information_schema`.
@@ -408,6 +489,8 @@ pub struct MigrationReport {
     pub interrupted_diagnosis: Option<InterruptedMigrationDiagnosis>,
     /// Safe resumption plan if an interrupted migration was diagnosed.
     pub resumption_plan: Option<ResumptionPlan>,
+    /// Volume-aware budget evaluation for pending migrations.
+    pub budget_report: Option<MigrationBudgetReport>,
 }
 
 impl MigrationReport {
@@ -522,6 +605,22 @@ impl MigrationReport {
             }
         }
 
+        // Volume-aware budget report
+        if let Some(budget) = &self.budget_report {
+            out.push_str("\n─── Volume-Aware Migration Budget ─────────────────────────\n");
+            out.push_str(&format!(
+                "  Status             : {}\n",
+                if budget.passed { "✓ WITHIN BUDGET" } else { "✗ BUDGET EXCEEDED" }
+            ));
+            out.push_str(&format!("  {}\n", budget.summary));
+            for v in &budget.violations {
+                out.push_str(&format!(
+                    "  ⚠ [{:03}] {} — {}: observed {}, budget {}\n",
+                    v.version, v.migration_name, v.dimension, v.observed, v.budget
+                ));
+            }
+        }
+
         // Compatibility findings
         if !self.compat_findings.is_empty() {
             out.push_str("\n─── Backward Compatibility ────────────────────────────────\n");
@@ -573,6 +672,10 @@ pub struct CheckOptions {
     pub diagnose_interrupted: bool,
     /// Row count threshold to treat a table as "populated / large" (default: 10,000).
     pub large_table_threshold: i64,
+    /// Optional volume profile used to evaluate migrations against `budget`.
+    pub volume_profile: Option<VolumeProfile>,
+    /// Operational budget enforced when `volume_profile` is provided.
+    pub budget: MigrationBudget,
 }
 
 impl Default for CheckOptions {
@@ -586,6 +689,8 @@ impl Default for CheckOptions {
             check_populated_schema: false,
             diagnose_interrupted: false,
             large_table_threshold: 10_000,
+            volume_profile: None,
+            budget: MigrationBudget::default(),
         }
     }
 }
@@ -632,6 +737,20 @@ impl MigrationChecker {
         // 4. Migration classification
         if opts.classify_migrations {
             report.classifications = self.classify_all_migrations();
+        }
+
+        // 4b. Volume-aware budget evaluation (when a representative profile is supplied)
+        if let Some(profile) = &opts.volume_profile {
+            let classifications = if report.classifications.is_empty() {
+                self.classify_all_migrations()
+            } else {
+                report.classifications.clone()
+            };
+            report.budget_report = Some(evaluate_migration_budget(
+                &classifications,
+                profile,
+                &opts.budget,
+            ));
         }
 
         // 5. Snapshot schema BEFORE migrations are applied
@@ -1586,6 +1705,170 @@ pub fn get_known_migration_catalog() -> Vec<MigrationClassification> {
     ]
 }
 
+// ── Volume-Aware Budget Evaluation Logic ──────────────────────────────────────
+
+/// Estimate the operational impact of a single migration against a volume profile.
+pub fn estimate_migration_impact(
+    class: &MigrationClassification,
+    profile: &VolumeProfile,
+) -> MigrationImpactEstimate {
+    let max_rows = class
+        .target_tables
+        .iter()
+        .map(|t| {
+            profile
+                .row_counts
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(t))
+                .map(|(_, &rows)| rows.max(0))
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0);
+
+    let avg_row_bytes = profile.avg_row_bytes.max(1);
+    let write_rps = profile.write_rows_per_second.max(1);
+    let apply_bps = profile.replica_apply_bytes_per_second.max(1);
+
+    // Base lock duration depends on the lock impact class.
+    let estimated_lock_ms: u64 = match class.lock_impact {
+        LockImpact::Instant => 10,
+        LockImpact::WriteBlocking => {
+            // Index builds / backfills scale with rows processed.
+            let rows_per_ms = write_rps / 1_000;
+            let base = if rows_per_ms > 0 {
+                (max_rows as u64) / rows_per_ms
+            } else {
+                (max_rows as u64).saturating_mul(1_000) / write_rps
+            };
+            base.max(10)
+        }
+        LockImpact::ExclusiveBlocking => {
+            // Full table rewrite: read + write every tuple.
+            let rows_per_ms = write_rps / 1_000;
+            let base = if rows_per_ms > 0 {
+                (max_rows as u64).saturating_mul(2) / rows_per_ms
+            } else {
+                (max_rows as u64).saturating_mul(2_000) / write_rps
+            };
+            base.max(10)
+        }
+    };
+
+    // Disk growth: index builds and rewrites duplicate table data.
+    let table_bytes = max_rows.saturating_mul(avg_row_bytes);
+    let estimated_disk_bytes: i64 = match class.data_impact {
+        DataImpact::MetadataOnly => 0,
+        DataImpact::IndexBuild => table_bytes / 2,
+        DataImpact::TableScan => 0,
+        DataImpact::FullTableRewrite => table_bytes,
+        DataImpact::DataBackfill => table_bytes / 4,
+        DataImpact::Destructive => 0,
+    };
+
+    // Replica lag: WAL volume generated by the migration divided by apply throughput.
+    let wal_bytes = estimated_disk_bytes.max(if class.data_impact == DataImpact::MetadataOnly {
+        0
+    } else {
+        table_bytes / 8
+    });
+    let estimated_replica_lag_ms: u64 =
+        ((wal_bytes as u64).saturating_mul(1_000)) / (apply_bps as u64);
+
+    let rollback_feasible = class.rollback.strategy != RollbackStrategy::SnapshotRestore
+        && (class.rollback.down_sql.is_some()
+            || class.rollback.strategy == RollbackStrategy::ManualIntervention);
+
+    MigrationImpactEstimate {
+        migration_name: class.name.clone(),
+        version: class.version,
+        estimated_lock_ms,
+        estimated_disk_bytes,
+        estimated_replica_lag_ms,
+        rollback_feasible,
+    }
+}
+
+/// Evaluate migrations against an operational budget using a representative volume profile.
+pub fn evaluate_migration_budget(
+    classifications: &[MigrationClassification],
+    profile: &VolumeProfile,
+    budget: &MigrationBudget,
+) -> MigrationBudgetReport {
+    let mut estimates = Vec::new();
+    let mut violations = Vec::new();
+
+    for class in classifications {
+        let estimate = estimate_migration_impact(class, profile);
+
+        if estimate.estimated_lock_ms > budget.max_lock_ms {
+            violations.push(BudgetViolation {
+                migration_name: class.name.clone(),
+                version: class.version,
+                dimension: "lock_duration".to_string(),
+                observed: format!("{} ms", estimate.estimated_lock_ms),
+                budget: format!("{} ms", budget.max_lock_ms),
+            });
+        }
+
+        if estimate.estimated_disk_bytes > budget.max_disk_bytes {
+            violations.push(BudgetViolation {
+                migration_name: class.name.clone(),
+                version: class.version,
+                dimension: "disk_growth".to_string(),
+                observed: format!("{} bytes", estimate.estimated_disk_bytes),
+                budget: format!("{} bytes", budget.max_disk_bytes),
+            });
+        }
+
+        if estimate.estimated_replica_lag_ms > budget.max_replica_lag_ms {
+            violations.push(BudgetViolation {
+                migration_name: class.name.clone(),
+                version: class.version,
+                dimension: "replica_lag".to_string(),
+                observed: format!("{} ms", estimate.estimated_replica_lag_ms),
+                budget: format!("{} ms", budget.max_replica_lag_ms),
+            });
+        }
+
+        if budget.require_rollback_path && !estimate.rollback_feasible {
+            violations.push(BudgetViolation {
+                migration_name: class.name.clone(),
+                version: class.version,
+                dimension: "rollback_feasibility".to_string(),
+                observed: "no feasible rollback path".to_string(),
+                budget: "reversible or documented manual rollback".to_string(),
+            });
+        }
+
+        estimates.push(estimate);
+    }
+
+    let passed = violations.is_empty();
+    let summary = if passed {
+        format!(
+            "All {} migration(s) within budget (lock <= {} ms, disk <= {} bytes, replica lag <= {} ms).",
+            estimates.len(),
+            budget.max_lock_ms,
+            budget.max_disk_bytes,
+            budget.max_replica_lag_ms
+        )
+    } else {
+        format!(
+            "{} budget violation(s) across {} migration(s); review before applying to production.",
+            violations.len(),
+            estimates.len()
+        )
+    };
+
+    MigrationBudgetReport {
+        estimates,
+        violations,
+        passed,
+        summary,
+    }
+}
+
 // ── Populated Schema Evaluation Logic ─────────────────────────────────────────
 
 /// Evaluate risk when applying migrations against populated tables.
@@ -2237,6 +2520,91 @@ mod tests {
     }
 
     #[test]
+    fn budget_passes_for_small_volume_profile() {
+        let catalog = get_known_migration_catalog();
+        let profile = VolumeProfile {
+            row_counts: HashMap::from([
+                ("pools".to_string(), 100),
+                ("predictions".to_string(), 500),
+                ("referrals".to_string(), 50),
+            ]),
+            ..VolumeProfile::default()
+        };
+        let budget = MigrationBudget::default();
+        let report = evaluate_migration_budget(&catalog, &profile, &budget);
+        assert!(report.passed, "violations: {:?}", report.violations);
+        assert_eq!(report.estimates.len(), catalog.len());
+    }
+
+    #[test]
+    fn budget_flags_full_table_rewrite_on_large_volume() {
+        let catalog = get_known_migration_catalog();
+        let profile = VolumeProfile {
+            row_counts: HashMap::from([
+                ("pools".to_string(), 5_000_000),
+                ("predictions".to_string(), 20_000_000),
+            ]),
+            avg_row_bytes: 256,
+            write_rows_per_second: 500,
+            replica_apply_bytes_per_second: 10 * 1024 * 1024,
+        };
+        let budget = MigrationBudget {
+            max_lock_ms: 5_000,
+            max_disk_bytes: 64 * 1024 * 1024,
+            max_replica_lag_ms: 5_000,
+            require_rollback_path: true,
+        };
+        let report = evaluate_migration_budget(&catalog, &profile, &budget);
+        assert!(!report.passed);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| v.migration_name == "004_enhance_schema_precision.sql"
+                && v.dimension == "lock_duration"));
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| v.dimension == "disk_growth"));
+    }
+
+    #[test]
+    fn budget_flags_missing_rollback_path() {
+        let mut class = get_known_migration_catalog()
+            .into_iter()
+            .find(|c| c.name == "004_enhance_schema_precision.sql")
+            .expect("found 004");
+        class.rollback = RollbackPlan {
+            strategy: RollbackStrategy::SnapshotRestore,
+            down_sql: None,
+            instructions: "Restore from snapshot.".to_string(),
+        };
+        let profile = VolumeProfile::default();
+        let budget = MigrationBudget::default();
+        let report = evaluate_migration_budget(&[class], &profile, &budget);
+        assert!(!report.passed);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| v.dimension == "rollback_feasibility"));
+    }
+
+    #[test]
+    fn estimate_metadata_only_migration_has_zero_disk_growth() {
+        let class = get_known_migration_catalog()
+            .into_iter()
+            .find(|c| c.name == "012_claim_deadlines_and_unclaimed_funds.sql")
+            .expect("found 012");
+        let profile = VolumeProfile {
+            row_counts: HashMap::from([("pools".to_string(), 1_000_000)]),
+            ..VolumeProfile::default()
+        };
+        let estimate = estimate_migration_impact(&class, &profile);
+        assert_eq!(estimate.estimated_disk_bytes, 0);
+        assert_eq!(estimate.estimated_lock_ms, 10);
+        assert!(estimate.rollback_feasible);
+    }
+
+    #[test]
     fn report_summary_contains_expected_sections() {
         let mut report = MigrationReport::default();
         report.pending_migrations = 2;
@@ -2255,5 +2623,27 @@ mod tests {
         assert!(summary.contains("Lock & Data Impact Classifications"));
         assert!(summary.contains("new_table"));
         assert!(summary.contains("No breaking changes"));
+    }
+
+    #[test]
+    fn report_summary_includes_budget_section() {
+        let mut report = MigrationReport::default();
+        report.budget_report = Some(MigrationBudgetReport {
+            estimates: Vec::new(),
+            violations: vec![BudgetViolation {
+                migration_name: "004_enhance_schema_precision.sql".to_string(),
+                version: 4,
+                dimension: "lock_duration".to_string(),
+                observed: "12000 ms".to_string(),
+                budget: "5000 ms".to_string(),
+            }],
+            passed: false,
+            summary: "1 budget violation(s)".to_string(),
+        });
+
+        let summary = report.summary();
+        assert!(summary.contains("Volume-Aware Migration Budget"));
+        assert!(summary.contains("BUDGET EXCEEDED"));
+        assert!(summary.contains("lock_duration"));
     }
 }

@@ -7,7 +7,7 @@
 //! - Session invalidation on password/key changes
 //! - Session activity logging for audit trails
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +23,68 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
 pub const DEFAULT_MAX_SESSIONS_PER_USER: usize = 5;
 /// Cap on retained activity log entries.
 const ACTIVITY_LOG_CAPACITY: usize = 2_000;
+/// Domain separator bound into every signed-message envelope.
+pub const SIGNED_MESSAGE_DOMAIN: &str = "stellar-route-auth-v1";
+/// Default lifetime of a signed-message envelope.
+pub const DEFAULT_SIGNED_MESSAGE_TTL_SECS: u64 = 5 * 60;
+/// Cap on retained consumed nonces (oldest entries are dropped first).
+const CONSUMED_NONCE_CAPACITY: usize = 10_000;
+
+/// A signed-message envelope that binds a wallet signature to a specific
+/// domain, network, action, expiry, wallet identity, and nonce.
+///
+/// Verification is performed by [`SessionStore::verify_signed_message`], which
+/// enforces expiry and single-use nonce consumption so a captured message
+/// cannot be replayed across networks, actions, or after expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SignedMessageEnvelope {
+    /// Domain separator (must equal [`SIGNED_MESSAGE_DOMAIN`]).
+    pub domain: String,
+    /// Network identifier the signature is bound to (e.g. `testnet`).
+    pub network: String,
+    /// Action being authorized (e.g. `login`, `step_up`).
+    pub action: String,
+    /// Wallet address that produced the signature.
+    pub wallet: String,
+    /// Single-use nonce.
+    pub nonce: String,
+    /// Expiry timestamp in Unix milliseconds.
+    pub expires_at_unix_ms: u64,
+}
+
+/// Reasons a signed-message envelope may be rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedMessageError {
+    /// Domain separator did not match [`SIGNED_MESSAGE_DOMAIN`].
+    DomainMismatch,
+    /// Envelope was bound to a different network than expected.
+    NetworkMismatch,
+    /// Envelope was bound to a different action than expected.
+    ActionMismatch,
+    /// Envelope wallet did not match the expected wallet identity.
+    WalletMismatch,
+    /// Envelope has passed its expiry timestamp.
+    Expired,
+    /// Nonce was empty or has already been consumed.
+    NonceReused,
+}
+
+impl SignedMessageEnvelope {
+    /// Build a canonical, deterministic message string for signing/verification.
+    ///
+    /// Field order is fixed so the encoding is stable across clients.
+    pub fn canonical_message(&self) -> String {
+        format!(
+            "{}\nnetwork={}\naction={}\nwallet={}\nnonce={}\nexpires_at_unix_ms={}",
+            self.domain,
+            self.network,
+            self.action,
+            self.wallet,
+            self.nonce,
+            self.expires_at_unix_ms
+        )
+    }
+}
 
 /// Configuration for the session store.
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +164,33 @@ struct SessionStoreInner {
     /// user_address → credential/key version
     key_versions: Mutex<HashMap<String, u64>>,
     activity: Mutex<VecDeque<SessionActivity>>,
+    /// Consumed nonces (bounded, insertion-ordered) for replay protection.
+    consumed_nonces: Mutex<ConsumedNonces>,
+}
+
+/// Bounded, insertion-ordered set of consumed nonces.
+#[derive(Default)]
+struct ConsumedNonces {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl ConsumedNonces {
+    fn contains(&self, nonce: &str) -> bool {
+        self.set.contains(nonce)
+    }
+
+    fn insert(&mut self, nonce: String) {
+        if !self.set.insert(nonce.clone()) {
+            return;
+        }
+        self.order.push_back(nonce);
+        while self.order.len() > CONSUMED_NONCE_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
 }
 
 impl Default for SessionStore {
@@ -119,8 +208,49 @@ impl SessionStore {
                 by_user: Mutex::new(HashMap::new()),
                 key_versions: Mutex::new(HashMap::new()),
                 activity: Mutex::new(VecDeque::new()),
+                consumed_nonces: Mutex::new(ConsumedNonces::default()),
             }),
         }
+    }
+
+    /// Verify a signed-message envelope against the expected network, action,
+    /// and wallet identity, enforcing expiry and single-use nonce consumption.
+    ///
+    /// On success the nonce is consumed and cannot be used again. On failure
+    /// the nonce is left unconsumed so a legitimate retry with corrected
+    /// parameters is still possible.
+    pub fn verify_signed_message(
+        &self,
+        envelope: &SignedMessageEnvelope,
+        expected_network: &str,
+        expected_action: &str,
+        expected_wallet: &str,
+    ) -> Result<(), SignedMessageError> {
+        if envelope.domain != SIGNED_MESSAGE_DOMAIN {
+            return Err(SignedMessageError::DomainMismatch);
+        }
+        if envelope.network != expected_network {
+            return Err(SignedMessageError::NetworkMismatch);
+        }
+        if envelope.action != expected_action {
+            return Err(SignedMessageError::ActionMismatch);
+        }
+        if envelope.wallet != expected_wallet {
+            return Err(SignedMessageError::WalletMismatch);
+        }
+        if envelope.nonce.is_empty() {
+            return Err(SignedMessageError::NonceReused);
+        }
+        if unix_ms_now() >= envelope.expires_at_unix_ms {
+            return Err(SignedMessageError::Expired);
+        }
+
+        let mut consumed = self.inner.consumed_nonces.lock().expect("consumed_nonces");
+        if consumed.contains(&envelope.nonce) {
+            return Err(SignedMessageError::NonceReused);
+        }
+        consumed.insert(envelope.nonce.clone());
+        Ok(())
     }
 
     /// Create a new session, rotating the session id (fixation prevention).
@@ -597,5 +727,109 @@ mod tests {
         assert!(log
             .iter()
             .any(|a| a.kind == SessionActivityKind::Authenticated));
+    }
+
+    fn envelope(network: &str, action: &str, wallet: &str, nonce: &str) -> SignedMessageEnvelope {
+        SignedMessageEnvelope {
+            domain: SIGNED_MESSAGE_DOMAIN.to_string(),
+            network: network.to_string(),
+            action: action.to_string(),
+            wallet: wallet.to_string(),
+            nonce: nonce.to_string(),
+            expires_at_unix_ms: unix_ms_now() + 60_000,
+        }
+    }
+
+    #[test]
+    fn signed_message_accepts_valid_envelope_once() {
+        let store = SessionStore::default();
+        let env = envelope("testnet", "login", "GWALLET", "nonce-1");
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "login", "GWALLET"),
+            Ok(())
+        );
+        // Replay of the same nonce is rejected.
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "login", "GWALLET"),
+            Err(SignedMessageError::NonceReused)
+        );
+    }
+
+    #[test]
+    fn signed_message_rejects_cross_network_replay() {
+        let store = SessionStore::default();
+        let env = envelope("testnet", "login", "GWALLET", "nonce-net");
+        assert_eq!(
+            store.verify_signed_message(&env, "mainnet", "login", "GWALLET"),
+            Err(SignedMessageError::NetworkMismatch)
+        );
+        // Failed verification must not consume the nonce.
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "login", "GWALLET"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn signed_message_rejects_cross_action_replay() {
+        let store = SessionStore::default();
+        let env = envelope("testnet", "login", "GWALLET", "nonce-action");
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "step_up", "GWALLET"),
+            Err(SignedMessageError::ActionMismatch)
+        );
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "login", "GWALLET"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn signed_message_rejects_wrong_wallet_and_domain() {
+        let store = SessionStore::default();
+        let env = envelope("testnet", "login", "GWALLET", "nonce-wallet");
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "login", "GOTHER"),
+            Err(SignedMessageError::WalletMismatch)
+        );
+
+        let mut bad_domain = env.clone();
+        bad_domain.domain = "other-domain".to_string();
+        assert_eq!(
+            store.verify_signed_message(&bad_domain, "testnet", "login", "GWALLET"),
+            Err(SignedMessageError::DomainMismatch)
+        );
+    }
+
+    #[test]
+    fn signed_message_rejects_expired_envelope() {
+        let store = SessionStore::default();
+        let mut env = envelope("testnet", "login", "GWALLET", "nonce-expired");
+        env.expires_at_unix_ms = unix_ms_now().saturating_sub(1);
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "login", "GWALLET"),
+            Err(SignedMessageError::Expired)
+        );
+    }
+
+    #[test]
+    fn signed_message_rejects_empty_nonce() {
+        let store = SessionStore::default();
+        let env = envelope("testnet", "login", "GWALLET", "");
+        assert_eq!(
+            store.verify_signed_message(&env, "testnet", "login", "GWALLET"),
+            Err(SignedMessageError::NonceReused)
+        );
+    }
+
+    #[test]
+    fn canonical_message_is_deterministic_and_binds_fields() {
+        let a = envelope("testnet", "login", "GWALLET", "nonce-c");
+        let b = envelope("testnet", "login", "GWALLET", "nonce-c");
+        assert_eq!(a.canonical_message(), b.canonical_message());
+
+        let mut c = a.clone();
+        c.network = "mainnet".to_string();
+        assert_ne!(a.canonical_message(), c.canonical_message());
     }
 }

@@ -2100,3 +2100,140 @@ fn test_role_queries_are_side_effect_free() {
     }
     assert_eq!(client.get_operator_count(), count_before);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Threshold administration and recovery invariants (issue #488)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Threat-model coverage for signer compromise, collusion, lost-key recovery,
+// malicious upgrades and emergency actions. These tests pin the invariants
+// that the threshold-administration controls rely on:
+//   * approvals below the configured threshold never take effect;
+//   * a signer cannot be counted twice for the same proposal;
+//   * rotation that would drop the signer set below the minimum quorum is
+//     rejected, so a compromised signer cannot shrink the quorum;
+//   * emergency recovery is authorized, bounded and audited via events.
+
+/// Helper: configure a threshold and signer set on a fresh contract.
+fn setup_threshold(
+    env: &Env,
+    admin: &Address,
+    signers: &[Address],
+    threshold: u32,
+) -> AccessControlClient<'_> {
+    let contract_id = env.register(AccessControl, ());
+    let client = AccessControlClient::new(env, &contract_id);
+    client.init(admin);
+    for signer in signers.iter() {
+        client.assign_role(admin, signer, &Role::Operator);
+    }
+    client.set_admin_threshold(admin, &threshold);
+    client
+}
+
+/// Approvals below the configured threshold must never execute the action.
+#[test]
+fn test_below_threshold_approvals_are_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let signer1 = Address::generate(&env);
+    let signer2 = Address::generate(&env);
+    let signer3 = Address::generate(&env);
+    let client = setup_threshold(&env, &admin, &[signer1.clone(), signer2.clone(), signer3.clone()], 3);
+
+    let action = Symbol::new(&env, "rotate_signer");
+    let proposal_id = client.propose_admin_action(&admin, &action);
+
+    // Two of three approvals is below threshold: the action stays pending.
+    client.approve_admin_action(&signer1, &proposal_id);
+    client.approve_admin_action(&signer2, &proposal_id);
+    assert!(!client.is_admin_action_executed(&proposal_id));
+
+    let result = client.try_execute_admin_action(&admin, &proposal_id);
+    assert_eq!(result, Err(Ok(PrediFiError::InsufficientApprovals)));
+    assert!(!client.is_admin_action_executed(&proposal_id));
+
+    // The third approval crosses the threshold and the action executes.
+    client.approve_admin_action(&signer3, &proposal_id);
+    client.execute_admin_action(&admin, &proposal_id);
+    assert!(client.is_admin_action_executed(&proposal_id));
+}
+
+/// A single signer cannot satisfy a multi-signature threshold by approving
+/// the same proposal more than once.
+#[test]
+fn test_duplicate_signer_approvals_are_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let signer1 = Address::generate(&env);
+    let signer2 = Address::generate(&env);
+    let client = setup_threshold(&env, &admin, &[signer1.clone(), signer2.clone()], 2);
+
+    let action = Symbol::new(&env, "emergency_pause");
+    let proposal_id = client.propose_admin_action(&admin, &action);
+
+    client.approve_admin_action(&signer1, &proposal_id);
+    let duplicate = client.try_approve_admin_action(&signer1, &proposal_id);
+    assert_eq!(duplicate, Err(Ok(PrediFiError::AlreadyApproved)));
+
+    // The duplicate attempt must not have counted toward the threshold.
+    assert_eq!(client.get_admin_action_approvals(&proposal_id), 1);
+    assert_eq!(
+        client.try_execute_admin_action(&admin, &proposal_id),
+        Err(Ok(PrediFiError::InsufficientApprovals))
+    );
+}
+
+/// Rotation that would leave fewer signers than the minimum quorum must be
+/// rejected, preventing a compromised signer from shrinking the quorum.
+#[test]
+fn test_rotation_below_minimum_quorum_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let signer1 = Address::generate(&env);
+    let signer2 = Address::generate(&env);
+    let signer3 = Address::generate(&env);
+    let client = setup_threshold(&env, &admin, &[signer1.clone(), signer2.clone(), signer3.clone()], 3);
+
+    // Removing a signer while the threshold is 3 would drop the set below quorum.
+    let result = client.try_rotate_signer(&admin, &signer3, &Address::generate(&env));
+    assert_eq!(result, Err(Ok(PrediFiError::ThresholdNotMet)));
+    assert!(client.has_role(&signer3, &Role::Operator));
+    assert_eq!(client.get_operator_count(), 3);
+
+    // Lowering the threshold first makes the rotation admissible.
+    client.set_admin_threshold(&admin, &2);
+    client.rotate_signer(&admin, &signer3, &Address::generate(&env));
+    assert!(!client.has_role(&signer3, &Role::Operator));
+    assert_eq!(client.get_operator_count(), 3);
+}
+
+/// Emergency recovery requires authorization and emits an audit event so the
+/// action is observable by monitoring and indexers.
+#[test]
+fn test_emergency_recovery_is_authorized_and_audited() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let signer1 = Address::generate(&env);
+    let signer2 = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let client = setup_threshold(&env, &admin, &[signer1.clone(), signer2.clone()], 2);
+
+    // An unauthorized caller cannot trigger emergency recovery.
+    let result = client.try_emergency_recover(&attacker, &admin);
+    assert_eq!(result, Err(Ok(PrediFiError::Unauthorized)));
+    assert!(!event_emitted(&env, "emergency_recovery"));
+
+    // An authorized admin can recover, and the action is audited.
+    client.emergency_recover(&admin, &admin);
+    assert!(event_emitted(&env, "emergency_recovery"));
+    assert!(client.has_role(&admin, &Role::Admin));
+}

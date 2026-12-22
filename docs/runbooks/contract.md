@@ -102,6 +102,66 @@ and the deployment scripts that set the admin address.
 - Confirmation that no production keys, secrets, or live-network transactions
   are included.
 
+### #488 — Threat model: threshold administration and recovery
+
+**Status:** design-gated. The threat model below maps signer compromise,
+collusion, lost-key recovery, malicious upgrades, and emergency actions to
+controls, owners, and residual risks. Implementation of the threshold model
+remains gated on the #403 design and on the evidence listed here.
+
+**Affected boundaries:** contract admin authority and its storage keys, the
+contract interface for admin entry points, the backend's admin/operator
+tooling, deployment scripts that set the admin address, and the operator
+runbook procedures in this document.
+
+**Threat model:**
+
+| Threat | Primary control | Owner | Residual risk |
+| --- | --- | --- | --- |
+| Single signer key compromised | `m`-of-`n` threshold on every admin entry point; no single key can upgrade, pause, or change parameters | contract-oncall | Compromise of `m` keys simultaneously; mitigated by signer count and rotation cadence |
+| Signer collusion (below threshold) | Quorum rule enforced on-chain; duplicate signers rejected; approvals are per-action and expire | contract-oncall | Collusion of `m` signers is indistinguishable from legitimate authority; detected by post-hoc review of admin events |
+| Signer collusion (at or above threshold) | Out-of-band review of every admin action; upgrade approval requires maintainer sign-off; emergency actions are logged and reviewed after the fact | maintainers | No on-chain defence against a full quorum; residual risk accepted and bounded by the review process |
+| Lost or unavailable signer keys | Documented emergency recovery path (below); rotation replaces a lost signer without dropping the effective quorum below the approved minimum | contract-oncall | Recovery itself requires quorum; a quorum-sized loss is an incident, not a routine operation |
+| Malicious or unreviewed upgrade | Versioned rollout plan; capability registry hash check ([416](416-capability-registry.md)); backend fails closed on mismatch | maintainers | A quorum-approved malicious upgrade is not preventable on-chain; mitigated by review and by the registry mismatch alarm |
+| Emergency action abused | Emergency actions are narrowly scoped, emit events, and are reviewed after the fact; they cannot move user funds outside the documented paths | contract-oncall | Emergency pause can deny service until reviewed; bounded by the review window |
+
+**Operator procedures:**
+
+1. **Enrollment.** Signers are added only through the explicit, auditable
+   enrollment entry point; enrollment is never a side effect of deployment.
+   Before enrolling, confirm the proposed signer set meets the approved
+   minimum signer count and that the initial threshold is recorded in the
+   change ticket. After enrollment, verify the on-chain signer set and
+   threshold match the ticket.
+2. **Rotation.** To remove or replace a signer, or to change the threshold,
+   submit the rotation through the threshold admin entry point. The rotation
+   must not transiently drop the effective quorum below the approved minimum;
+   a rotation that would do so is rejected on-chain and must not be worked
+   around. Record the old and new signer sets and threshold in the ticket.
+3. **Emergency recovery.** When signers are lost or compromised, follow the
+   documented recovery path: invoke the recovery entry point with the
+   remaining quorum, rotate out the affected signers, and restore the
+   approved threshold. Recovery actions emit events and are reviewed by the
+   maintainers after the fact; do not use recovery to perform routine
+   parameter changes.
+4. **Upgrade approval.** Every upgrade requires maintainer sign-off recorded
+   in the change ticket, a matching backend release embedding the new
+   `artifact_hash`, and the versioned rollout plan from the
+   [maintainer handbook](../maintainer-handbook.md). Do not upgrade a live
+   contract without that approval, and never bypass the capability registry
+   check.
+
+**Validation evidence required in the PR:**
+
+- Unit and integration tests covering enrollment, rotation, threshold
+  changes, and emergency recovery, including the negative cases
+  (below-threshold approvals rejected, duplicate signers rejected, rotation
+  that would violate the minimum quorum rejected).
+- A reproducible local run of the contract and backend test suites with the
+  exact commands and output recorded in the PR description.
+- Confirmation that no production keys, secrets, or live-network transactions
+  are included.
+
 ### #404 — Bonded oracle participation and slashing economics
 
 **Status:** design-gated. Oracle participation remains opt-in; no bond is

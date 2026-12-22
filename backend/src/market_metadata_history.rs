@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::safe_fetch::{validate_metadata_url, SafeFetchError};
+
 pub const MAX_HISTORY_PAGE_SIZE: usize = 100;
 pub const MAX_CHANGE_REASON_LEN: usize = 500;
 
@@ -138,8 +140,15 @@ impl MarketMetadataSnapshot {
                 message: "must be a positive Unix timestamp".to_string(),
             });
         }
+        if let Some(source) = &self.resolution_source {
+            validate_metadata_url(source).map_err(|err| MetadataHistoryError::Validation {
+                field: "resolution_source",
+                message: err.to_string(),
+            })?;
+        }
         Ok(())
     }
+=======
 }
 
 /// Deterministic before/after record for one modified metadata field.
@@ -1017,6 +1026,57 @@ mod tests {
             .unwrap();
         assert_eq!(correction.version, 3);
         assert_eq!(correction.origin, ChangeOrigin::Correction);
+    }
+
+    #[test]
+    fn rejects_private_address_and_unsafe_resolution_source_urls() {
+        let mut history = initialized_history();
+        let creator = MetadataActor::new("creator-1", MetadataActorRole::Creator);
+
+        for unsafe_url in [
+            "http://127.0.0.1/oracle",
+            "http://10.0.0.5/oracle",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/oracle",
+            "file:///etc/passwd",
+        ] {
+            let mut snap = history.current().unwrap().snapshot.clone();
+            snap.resolution_source = Some(unsafe_url.to_string());
+            let err = history
+                .record_change(
+                    &creator,
+                    MetadataUpdateRequest {
+                        expected_version: 1,
+                        origin: ChangeOrigin::CreatorEdit,
+                        reason: "Point at internal host".into(),
+                        timestamp_unix_ms: 1_500,
+                        next_snapshot: snap,
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MetadataHistoryError::Validation {
+                        field: "resolution_source",
+                        ..
+                    }
+                ),
+                "expected validation error for {unsafe_url}, got {err:?}"
+            );
+        }
+
+        // Initial creation also rejects unsafe resolution sources.
+        let mut bad_initial = initial_snapshot();
+        bad_initial.resolution_source = Some("http://192.168.1.10/oracle".into());
+        let mut fresh = MarketMetadataHistory::new(78, "creator-1").unwrap();
+        assert!(matches!(
+            fresh.record_initial(&creator, bad_initial, 1_000),
+            Err(MetadataHistoryError::Validation {
+                field: "resolution_source",
+                ..
+            })
+        ));
     }
 
     #[test]

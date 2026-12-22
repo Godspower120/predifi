@@ -19,6 +19,7 @@ import {
   ReactNode,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -33,19 +34,36 @@ const AnnouncerContext = createContext<AnnounceFn | null>(null);
 export function LiveRegionProvider({ children }: { children: ReactNode }) {
   const [polite, setPolite] = useState("");
   const [assertive, setAssertive] = useState("");
-  const timeoutRef = useRef<number | null>(null);
+  const timeoutRefs = useRef<Record<Politeness, number | null>>({
+    polite: null,
+    assertive: null,
+  });
 
   const announce = useCallback<AnnounceFn>((message, politeness = "polite") => {
     const setter = politeness === "assertive" ? setAssertive : setPolite;
     // Clear first so repeating the same message still triggers an announcement.
     setter("");
-    if (timeoutRef.current !== null) {
-      window.clearTimeout(timeoutRef.current);
+    const pending = timeoutRefs.current[politeness];
+    if (pending !== null) {
+      window.clearTimeout(pending);
     }
-    timeoutRef.current = window.setTimeout(() => {
-      timeoutRef.current = null;
+    timeoutRefs.current[politeness] = window.setTimeout(() => {
+      timeoutRefs.current[politeness] = null;
       setter(message);
     }, 50);
+  }, []);
+
+  useEffect(() => {
+    const refs = timeoutRefs.current;
+    return () => {
+      (Object.keys(refs) as Politeness[]).forEach((key) => {
+        const pending = refs[key];
+        if (pending !== null) {
+          window.clearTimeout(pending);
+          refs[key] = null;
+        }
+      });
+    };
   }, []);
 
   const value = useMemo(() => announce, [announce]);

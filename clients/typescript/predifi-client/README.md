@@ -89,11 +89,49 @@ response, or an `UNSUPPORTED_API_VERSION` error code, raises
 response header, and `client.assertVersionSupported()` checks the API index for
 sunset versions.
 
+## Authentication
+
+```ts
+const client = new PredifiClient({
+  baseUrl,
+  auth: { getToken: () => token, refresh: async () => fetchNewToken() },
+});
+```
+
+- `getToken` supplies the bearer token; return `undefined` to send none.
+- On a `401` the client calls `refresh` **once**, shared by all concurrent
+  requests, and retries each failed request once with the new token.
+- Tokens stay in memory only; nothing touches `localStorage`, cookies or disk.
+  `client.clearAuthCache()` forgets a refreshed token (e.g. on logout).
+- A caller-supplied `Authorization` header is never overridden or refreshed.
+- Failures raise `PredifiAuthError` (a `PredifiApiError`) with `reason`:
+  `token_unavailable` (getToken threw, nothing sent), `refresh_failed`
+  (see `cause`, no retry) or `unauthorized_after_refresh` (retry also 401).
+  A 401 with no `refresh` configured stays a plain `PredifiApiError`.
+
+## Instrumentation (opt-in)
+
+`instrumentation: { onRequest, onResponse, onRetry, onError }` receives
+redacted events: method, route template (`/api/v1/users/:param/history`), query
+key names, status, attempt, latency and error class/code. Tokens, signatures,
+addresses, query values, bodies, hosts and error messages are never included.
+`onRetry` fires for the auth-refresh retry. Hook exceptions are swallowed.
+
+## Webhook consumers
+
+`@predifi/client/webhooks` exports `verifyWebhook`, `signWebhook`,
+`MemoryReplayGuard` and `PredifiWebhookError`. Signatures cover the raw body
+bytes, enforce a clock-skew window, support key rotation and reject replayed
+delivery ids. See `sdk/webhook-conformance/README.md` and
+`examples/webhook-consumer.ts`. This subpath imports `node:crypto`; the main
+entry point stays runtime-neutral.
+
 ## Development
 
 ```bash
 npm install
-npm test                 # build + node:test suite
+npm test                 # build + node:test suite (incl. webhook conformance)
+npm run fixtures:check   # webhook fixtures are up to date
 npm run typecheck
 npm run examples:typecheck
 ```

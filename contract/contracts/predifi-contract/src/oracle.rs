@@ -1874,6 +1874,130 @@ impl PredifiContract {
     }
 }
 
+/// Documented resource ceiling for the worst-case oracle resolution path
+/// (issue #475). The worst case populates the maximum number of oracle
+/// signers, supported feeds and freshness bounds, then drives an
+/// oracle-vote resolution to completion. The measured CPU instruction count
+/// and memory bytes must stay below these ceilings so that protocol limits
+/// are never approached.
+pub(crate) const WORST_CASE_ORACLE_MAX_SIGNERS: u32 = 32;
+pub(crate) const WORST_CASE_ORACLE_MAX_FEEDS: u32 = 32;
+pub(crate) const WORST_CASE_ORACLE_CPU_CEILING: u64 = 100_000_000;
+pub(crate) const WORST_CASE_ORACLE_MEM_CEILING: u64 = 40 * 1024 * 1024;
+
+#[cfg(test)]
+mod worst_case_oracle_state_tests {
+    use super::*;
+    use crate::{MarketState, PredifiContract, PredifiContractClient, PredifiError};
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{symbol_short, Address, Env, String, Symbol, Vec};
+
+    fn setup(env: &Env) -> (Address, PredifiContractClient<'_>) {
+        env.mock_all_auths();
+        let contract_id = env.register(PredifiContract, ());
+        let client = PredifiContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        client.initialize(&admin, &250u32, &0u64, &0u64, &0u64);
+        (admin, client)
+    }
+
+    /// Populate the maximum oracle state: signers, supported feeds, freshness
+    /// bounds and a whitelisted oracle, then exercise oracle-driven resolution
+    /// and assert the measured resource usage stays within the documented
+    /// ceiling. Emits a `GAS_BUDGET` measurement for the worst-case path.
+    #[test]
+    fn worst_case_oracle_state_resolution_stays_within_ceiling() {
+        let env = Env::default();
+        let (admin, client) = setup(&env);
+
+        // Maximum oracle signers.
+        for i in 0..WORST_CASE_ORACLE_MAX_SIGNERS {
+            let mut bytes = [0u8; 32];
+            bytes[0] = (i & 0xff) as u8;
+            bytes[1] = ((i >> 8) & 0xff) as u8;
+            bytes[31] = 0xAB;
+            let signer = soroban_sdk::BytesN::from_array(&env, &bytes);
+            client.add_oracle_signer(&admin, &signer);
+        }
+        assert_eq!(
+            client.get_oracle_signers().len(),
+            WORST_CASE_ORACLE_MAX_SIGNERS
+        );
+
+        // Maximum supported feeds.
+        for i in 0..WORST_CASE_ORACLE_MAX_FEEDS {
+            let feed: Symbol = Symbol::new(&env, &format!("FEED{}", i));
+            client.add_supported_feed(&admin, &feed);
+        }
+        assert_eq!(
+            client.get_supported_feeds().len(),
+            WORST_CASE_ORACLE_MAX_FEEDS
+        );
+
+        // Governed freshness bounds at their widest.
+        client.set_oracle_freshness_bounds(&admin, &1u64, &u64::MAX / 2);
+
+        // Whitelist an oracle and configure a market oracle config.
+        let oracle = Address::generate(&env);
+        client.add_oracle(&admin, &oracle);
+
+        let feed_id: Symbol = Symbol::new(&env, "FEED0");
+        let pool_id = client.create_pool(
+            &admin,
+            &1_000i128,
+            &2u32,
+            &0u64,
+            &0u64,
+            &0u64,
+            &String::from_str(&env, "worst-case"),
+            &String::from_str(&env, "worst-case"),
+            &Vec::new(&env),
+        );
+
+        let config = crate::MarketOracleConfig {
+            oracle: oracle.clone(),
+            feed_id: feed_id.clone(),
+            max_staleness_seconds: 1_000u64,
+        };
+        client.set_market_oracle_config(&admin, &pool_id, &config);
+
+        // Advance past the resolution delay and resolve via oracle vote.
+        env.ledger().set_timestamp(10_000);
+        client.oracle_resolve(&oracle, &pool_id, &1u32, &String::from_str(&env, "proof"));
+
+        let pool = client.get_pool(&pool_id);
+        assert_eq!(pool.state, MarketState::Resolved);
+        assert_eq!(pool.outcome, 1u32);
+
+        // Measure the worst-case oracle resolution path.
+        let cpu_before = env.budget().cpu_instruction_cost();
+        let mem_before = env.budget().memory_bytes_cost();
+        client.oracle_resolve(&oracle, &pool_id, &1u32, &String::from_str(&env, "proof"));
+        let cpu_used = env.budget().cpu_instruction_cost().saturating_sub(cpu_before);
+        let mem_used = env.budget().memory_bytes_cost().saturating_sub(mem_before);
+
+        soroban_sdk::log!(
+            &env,
+            "GAS_BUDGET worst-case oracle resolution: cpu={} mem={}",
+            cpu_used,
+            mem_used
+        );
+
+        assert!(
+            cpu_used <= WORST_CASE_ORACLE_CPU_CEILING,
+            "worst-case oracle resolution CPU {} exceeds ceiling {}",
+            cpu_used,
+            WORST_CASE_ORACLE_CPU_CEILING
+        );
+        assert!(
+            mem_used <= WORST_CASE_ORACLE_MEM_CEILING,
+            "worst-case oracle resolution memory {} exceeds ceiling {}",
+            mem_used,
+            WORST_CASE_ORACLE_MEM_CEILING
+        );
+    }
+}
+
 #[contractimpl]
 impl OracleCallback for PredifiContract {
     fn oracle_resolve(

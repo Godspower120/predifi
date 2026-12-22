@@ -49,6 +49,7 @@ export interface ApiErrorInit {
   body?: unknown;
   rawBody?: string;
   headers?: Headers;
+  cause?: unknown;
 }
 
 /**
@@ -69,7 +70,7 @@ export class PredifiApiError extends PredifiError {
   readonly headers?: Headers;
 
   constructor(message: string, init: ApiErrorInit = {}) {
-    super(message);
+    super(message, init.cause !== undefined ? { cause: init.cause } : undefined);
     this.status = init.status;
     this.code = init.code;
     this.requestId = init.requestId;
@@ -94,6 +95,32 @@ export class PredifiApiError extends PredifiError {
   static fromEnvelope(envelope: unknown, status?: number): PredifiApiError {
     const info = extractApiError(envelope, '', status ?? 200);
     return new PredifiApiError(info.message, { ...info, status, body: envelope });
+  }
+}
+
+export type AuthFailureReason = 'token_unavailable' | 'refresh_failed' | 'unauthorized_after_refresh';
+
+export interface AuthErrorInit extends ApiErrorInit {
+  reason: AuthFailureReason;
+}
+
+/**
+ * Authentication could not be completed.
+ *
+ * - `token_unavailable`: `auth.getToken` threw; no request was sent.
+ * - `refresh_failed`: the server answered 401 and `auth.refresh` failed
+ *   (see `cause`); the request was not retried.
+ * - `unauthorized_after_refresh`: the retry with a refreshed token was
+ *   rejected with 401 again; the response is preserved on this error.
+ *
+ * A 401 with no `auth.refresh` configured stays a plain `PredifiApiError`.
+ */
+export class PredifiAuthError extends PredifiApiError {
+  readonly reason: AuthFailureReason;
+
+  constructor(message: string, init: AuthErrorInit) {
+    super(message, init);
+    this.reason = init.reason;
   }
 }
 

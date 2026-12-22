@@ -20,5 +20,38 @@
     "amount": {
       "stroops": "5000000"
     }
+  },
+  "clock": {
+    "description": "Deterministic deadline timestamps (Unix seconds) shared by lifecycle tests so boundaries can be asserted immediately before, at, and after each deadline without sleeps. Tests should derive probe timestamps as deadline - 1, deadline, and deadline + 1.",
+    "unit": "unix_seconds",
+    "base": 1700000000,
+    "deadlines": {
+      "close": 1700086400,
+      "resolution": 1700172800,
+      "claim": 1700259200,
+      "claim_extended": 1700345600
+    },
+    "probes": {
+      "close": {
+        "before": 1700086399,
+        "at": 1700086400,
+        "after": 1700086401
+      },
+      "resolution": {
+        "before": 1700172799,
+        "at": 1700172800,
+        "after": 1700172801
+      },
+      "claim": {
+        "before": 1700259199,
+        "at": 1700259200,
+        "after": 1700259201
+      },
+      "claim_extended": {
+        "before": 1700345599,
+        "at": 1700345600,
+        "after": 1700345601
+      }
+    }
   }
 }

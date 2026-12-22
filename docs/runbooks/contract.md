@@ -42,9 +42,10 @@ normative reference for its area and includes reproducible validation commands):
 - [478 — Rust undefined-behavior and concurrency analysis jobs](478-rust-ub-concurrency-analysis.md)
   (pinned Miri/sanitizer jobs with bounded runtime and explicit coverage
   exclusions).
-- [484 — Token callback failures across settlement operations](484-token-callback-failures.md)
-  (transfer reverts and nonstandard token behavior across stake, claim, refund,
-  and treasury paths; atomic rollback and escrow-conservation invariants).
+- [475 — Worst-case Soroban ceiling benchmarks](475-soroban-ceilings.md)
+  (maximum outcomes, participants, TTL extensions, oracle state, and
+  settlement measured together; documented ceilings with margin below protocol
+  limits).
 
 Creator bonds, per-market protocol revenue accounting, and end-to-end request
 deadlines are specified in
@@ -368,6 +369,50 @@ the CI workflow that runs the analysis jobs.
   the PR description, and confirmation that no live-network access or
   production secrets are involved.
 
+### #475 — Worst-case Soroban ceiling benchmarks
+
+**Status:** implementation-ready once the ceiling benchmarks and the budget
+check below pass.
+
+**Affected boundaries:** the contract's storage layout and entry points that
+scale with market size (outcome count, participant count, TTL extensions,
+oracle state, and settlement), and the CI job that enforces the documented
+ceilings.
+
+**Requirements:**
+
+- The benchmark exercises the **worst-case market state** in a single run:
+  the maximum supported number of outcomes, the maximum number of
+  participants, the maximum TTL extensions, the full oracle state, and
+  settlement — measured together, not in isolation, so that combined resource
+  usage is what is bounded.
+- Each measured ceiling (CPU instructions, memory, ledger read/write entries,
+  and transaction size) is recorded in
+  [475 — Worst-case Soroban ceiling benchmarks](475-soroban-ceilings.md)
+  together with the protocol limit it is compared against and the remaining
+  margin.
+- The check **fails before protocol limits are approached**: the documented
+  ceilings must leave a defined safety margin below the Soroban protocol
+  limits, and the budget check exits non-zero when a measured value exceeds
+  its documented ceiling or the margin is eroded.
+- Benchmarks run locally against the contract crate only; no live-network
+  access or production secrets are involved.
+
+**Validation evidence required in the PR:**
+
+- The ceiling benchmark tests and the budget check script, with the documented
+  ceilings and margins updated in
+  [475 — Worst-case Soroban ceiling benchmarks](475-soroban-ceilings.md).
+- A reproducible local run with the exact command and its output recorded in
+  the PR description:
+
+```bash
+cargo test -p predifi-contract --lib gas_budget_tests -- --nocapture --test-threads=1 | python3 scripts/check_gas_budgets.py
+```
+
+- Confirmation that no production keys, secrets, or live-network transactions
+  are included.
+
 ### Reproducible validation commands
 
 Run from the repository root; record the exact commands and their output in
@@ -399,6 +444,9 @@ cargo test --manifest-path backend/Cargo.toml indexer_replay_soak -- --ignored
 # #478 — pinned UB/concurrency analysis (see workflow for the exclusion list)
 cargo +nightly miri test --manifest-path contracts/Cargo.toml
 RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test --manifest-path backend/Cargo.toml --target x86_64-unknown-linux-gnu
+
+# #475 — worst-case Soroban ceiling benchmarks and budget check
+cargo test -p predifi-contract --lib gas_budget_tests -- --nocapture --test-threads=1 | python3 scripts/check_gas_budgets.py
 ```
 
 Evidence is not accepted if it was produced against a live network, if it

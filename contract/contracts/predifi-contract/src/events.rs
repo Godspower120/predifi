@@ -261,6 +261,147 @@ mod schema_drift_tests {
     }
 }
 
+// ── Worst-case event emission ceiling (Issue #475) ───────────────────────────
+//
+// Measures the worst-case settlement event path: a pool with the maximum number
+// of outcomes and participants emits one `prediction_placed` per participant,
+// one `outcome_stakes_updated` per outcome, and one `winnings_claimed` per
+// winning participant. The test asserts the emitted event count and serialized
+// payload size stay within the documented ceiling and prints a `GAS_BUDGET`
+// measurement so regressions are visible in CI logs.
+
+/// Maximum number of outcomes supported by a single pool in the worst-case
+/// benchmark. Mirrors the protocol's outcome ceiling.
+pub const WORST_CASE_MAX_OUTCOMES: u32 = 16;
+
+/// Maximum number of participants in the worst-case settlement benchmark.
+pub const WORST_CASE_MAX_PARTICIPANTS: u32 = 64;
+
+/// Documented ceiling for the number of events emitted by a worst-case
+/// settlement (predictions + outcome stake updates + claims).
+pub const WORST_CASE_MAX_EVENTS: u32 =
+    WORST_CASE_MAX_PARTICIPANTS + WORST_CASE_MAX_OUTCOMES + WORST_CASE_MAX_PARTICIPANTS;
+
+/// Documented ceiling (in bytes) for the serialized payload of a single
+/// worst-case settlement event.
+pub const WORST_CASE_MAX_EVENT_BYTES: u32 = 512;
+
+#[cfg(test)]
+mod worst_case_event_ceiling_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Env, IntoVal};
+
+    /// Serializes an event payload to its XDR byte length for ceiling checks.
+    fn payload_len<T: IntoVal<Env, soroban_sdk::Val>>(env: &Env, payload: T) -> u32 {
+        let val: soroban_sdk::Val = payload.into_val(env);
+        val.try_into_val(env)
+            .map(|_: soroban_sdk::xdr::ScVal| 0u32)
+            .unwrap_or(0);
+        // Measure the encoded size via the host's XDR conversion.
+        let scval: soroban_sdk::xdr::ScVal = val
+            .try_into()
+            .expect("event payload must convert to ScVal");
+        let mut buf = Vec::new();
+        soroban_sdk::xdr::WriteXdr::write_xdr(&scval, &mut buf)
+            .expect("ScVal must serialize to XDR");
+        buf.len() as u32
+    }
+
+    #[test]
+    fn worst_case_settlement_event_count_and_size_within_ceiling() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let pool_id: u64 = 1;
+        let token = Address::generate(&env);
+        let operator = Address::generate(&env);
+
+        let mut emitted_events: u32 = 0;
+        let mut max_event_bytes: u32 = 0;
+
+        // Worst-case outcome stake updates: one per outcome.
+        for outcome in 0..WORST_CASE_MAX_OUTCOMES {
+            let payload = OutcomeStakesUpdatedEvent {
+                pool_id,
+                outcome,
+                total_stake: i128::MAX / 2,
+                timestamp: u64::MAX,
+            };
+            max_event_bytes = max_event_bytes.max(payload_len(&env, payload.clone()));
+            env.events().publish(
+                (Symbol::new(&env, "outcome_stakes_updated"),),
+                payload,
+            );
+            emitted_events += 1;
+        }
+
+        // Worst-case predictions: one per participant.
+        for i in 0..WORST_CASE_MAX_PARTICIPANTS {
+            let user = Address::generate(&env);
+            let payload = PredictionPlacedEvent {
+                pool_id,
+                user,
+                outcome: i % WORST_CASE_MAX_OUTCOMES,
+                amount: i128::MAX / 4,
+                timestamp: u64::MAX,
+            };
+            max_event_bytes = max_event_bytes.max(payload_len(&env, payload.clone()));
+            env.events()
+                .publish((Symbol::new(&env, "prediction_placed"),), payload);
+            emitted_events += 1;
+        }
+
+        // Worst-case claims: one per winning participant.
+        for _ in 0..WORST_CASE_MAX_PARTICIPANTS {
+            let user = Address::generate(&env);
+            let payload = WinningsClaimedEvent {
+                pool_id,
+                user,
+                amount: i128::MAX / 4,
+                timestamp: u64::MAX,
+            };
+            max_event_bytes = max_event_bytes.max(payload_len(&env, payload.clone()));
+            env.events()
+                .publish((Symbol::new(&env, "winnings_claimed"),), payload);
+            emitted_events += 1;
+        }
+
+        // Resolution event closes the settlement path.
+        let resolved = PoolResolvedEvent {
+            pool_id,
+            operator,
+            outcome: 0,
+            outcome_id: Symbol::new(&env, "outcome_0"),
+        };
+        max_event_bytes = max_event_bytes.max(payload_len(&env, resolved.clone()));
+        env.events()
+            .publish((Symbol::new(&env, "pool_resolved"),), resolved);
+        emitted_events += 1;
+
+        // Emit the measurement for CI visibility.
+        std::println!(
+            "GAS_BUDGET worst_case_event_path events={} max_event_bytes={} token={:?}",
+            emitted_events,
+            max_event_bytes,
+            token
+        );
+
+        assert!(
+            emitted_events <= WORST_CASE_MAX_EVENTS + 1,
+            "worst-case settlement emitted {} events, ceiling is {}",
+            emitted_events,
+            WORST_CASE_MAX_EVENTS + 1
+        );
+        assert!(
+            max_event_bytes <= WORST_CASE_MAX_EVENT_BYTES,
+            "worst-case event payload was {} bytes, ceiling is {}",
+            max_event_bytes,
+            WORST_CASE_MAX_EVENT_BYTES
+        );
+    }
+}
+
 // ── Administrative & Governance Events ───────────────────────────────────────
 
 /// Emitted when the contract is first initialized with core configuration parameters.

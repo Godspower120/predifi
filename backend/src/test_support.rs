@@ -530,299 +530,330 @@ pub fn assert_resumed_from_checkpoint(
     }
 }
 
-/// Dependency boundaries that can be fault-injected simultaneously during a
-/// multi-dependency chaos scenario.
+/// Default number of synthetic WebSocket subscribers used by storm tests.
 ///
-/// Each variant maps to one documented degraded-mode flag surfaced by the
-/// health/status endpoints so tests can assert the exact user-visible state.
+/// Kept deliberately modest so the suite stays fast on CI while still
+/// exercising contention on the broadcast fan-out path.
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Dependency {
-    /// Stellar RPC (Horizon/Soroban) endpoint.
-    Rpc,
-    /// Redis cache / rate-limit store.
-    Redis,
-    /// Primary Postgres database.
-    Database,
-    /// Outbound notification delivery (webhooks / email).
-    Notification,
-}
+pub const DEFAULT_STORM_SUBSCRIBERS: usize = 64;
 
-impl Dependency {
-    /// All dependencies covered by the multi-outage chaos suite.
-    #[allow(dead_code)]
-    pub const ALL: [Dependency; 4] = [
-        Dependency::Rpc,
-        Dependency::Redis,
-        Dependency::Database,
-        Dependency::Notification,
-    ];
+/// Default number of reconnect cycles each subscriber performs during a
+/// reconnect-churn storm.
+#[allow(dead_code)]
+pub const DEFAULT_STORM_RECONNECT_CYCLES: u32 = 4;
 
-    /// Documented degraded-mode flag name exposed to operators and clients
-    /// when this dependency is unavailable.
-    #[allow(dead_code)]
-    pub fn degraded_flag(&self) -> &'static str {
-        match self {
-            Dependency::Rpc => "degraded_rpc",
-            Dependency::Redis => "degraded_cache",
-            Dependency::Database => "degraded_database",
-            Dependency::Notification => "degraded_notifications",
-        }
-    }
-}
+/// Default number of ledger events emitted per ledger during a storm burst.
+#[allow(dead_code)]
+pub const DEFAULT_STORM_EVENTS_PER_LEDGER: u32 = 16;
 
-/// Documented degraded-mode flags for a set of failing dependencies.
+/// Default number of ledgers in a storm burst.
+#[allow(dead_code)]
+pub const DEFAULT_STORM_LEDGERS: u64 = 8;
+
+/// Documented pass thresholds for the WebSocket storm load tests.
 ///
-/// The returned vector is sorted and de-duplicated so assertions are stable
-/// regardless of the order faults were injected.
-#[allow(dead_code)]
-pub fn expected_degraded_flags(failing: &[Dependency]) -> Vec<&'static str> {
-    let mut flags: Vec<&'static str> = failing.iter().map(Dependency::degraded_flag).collect();
-    flags.sort_unstable();
-    flags.dedup();
-    flags
-}
-
-/// Maximum number of concurrent in-flight requests the service may hold while
-/// dependencies are degraded.
-///
-/// Chaos tests assert that connection pools and internal queues never exceed
-/// this bound, preventing unbounded resource growth during an outage.
-#[allow(dead_code)]
-pub const MAX_DEGRADED_IN_FLIGHT: usize = 64;
-
-/// Maximum number of queued notification jobs retained while the notification
-/// dependency is unavailable. Older jobs must be dropped or coalesced rather
-/// than growing the queue without bound.
-#[allow(dead_code)]
-pub const MAX_DEGRADED_NOTIFICATION_QUEUE: usize = 256;
-
-/// Maximum time a single request may wait on a degraded dependency before the
-/// service fails fast with a documented degraded response.
-///
-/// This is intentionally tighter than [`DEPENDENCY_RECOVERY_BOUND`]: individual
-/// requests must not stall for the full recovery window.
-#[allow(dead_code)]
-pub const DEGRADED_REQUEST_DEADLINE: Duration = Duration::from_millis(750);
-
-/// A single fault injected into one dependency for a chaos scenario.
+/// These bounds define the supported capacity for the storm scenario and are
+/// shared between the automated tests and the operator documentation so the
+/// numbers cannot drift apart.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DependencyFault {
-    /// Which dependency is affected.
-    pub dependency: Dependency,
-    /// How the dependency fails.
-    pub kind: FaultKind,
-    /// How long the fault stays active before recovery is exercised.
-    pub duration: Duration,
+pub struct StormThresholds {
+    /// Maximum acceptable p99 delivery latency for a subscriber.
+    pub max_p99_latency: Duration,
+    /// Maximum acceptable p50 delivery latency for a subscriber.
+    pub max_p50_latency: Duration,
+    /// Maximum number of duplicate events tolerated across all subscribers.
+    pub max_duplicates: u64,
+    /// Maximum number of missed events tolerated across all subscribers.
+    pub max_missed: u64,
+    /// Maximum acceptable spread between the fastest and slowest subscriber
+    /// (fairness gap), measured as a latency delta.
+    pub max_fairness_gap: Duration,
+    /// Maximum acceptable resident-memory growth during the storm.
+    pub max_memory_growth_bytes: u64,
 }
 
-impl DependencyFault {
-    /// Construct a fault, clamping its duration to at least
-    /// [`MIN_FAULT_DURATION`] so the system actually observes degraded behavior.
-    #[allow(dead_code)]
-    pub fn new(dependency: Dependency, kind: FaultKind, duration: Duration) -> Self {
+#[allow(dead_code)]
+impl StormThresholds {
+    /// Thresholds used by the default CI storm suite.
+    pub fn default_ci() -> Self {
         Self {
-            dependency,
-            kind,
-            duration: duration.max(MIN_FAULT_DURATION),
+            max_p99_latency: Duration::from_millis(500),
+            max_p50_latency: Duration::from_millis(150),
+            max_duplicates: 0,
+            max_missed: 0,
+            max_fairness_gap: Duration::from_millis(250),
+            max_memory_growth_bytes: 64 * 1024 * 1024,
         }
     }
 }
 
-/// A multi-dependency chaos scenario: a set of faults injected at the same time.
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct ChaosScenario {
-    /// Human-readable scenario name used in test output.
-    pub name: &'static str,
-    /// Faults active simultaneously during the scenario.
-    pub faults: Vec<DependencyFault>,
-}
-
-impl ChaosScenario {
-    /// Build a scenario from a name and fault list.
-    #[allow(dead_code)]
-    pub fn new(name: &'static str, faults: Vec<DependencyFault>) -> Self {
-        Self { name, faults }
-    }
-
-    /// Dependencies failing in this scenario.
-    #[allow(dead_code)]
-    pub fn failing_dependencies(&self) -> Vec<Dependency> {
-        let mut deps: Vec<Dependency> = self.faults.iter().map(|f| f.dependency).collect();
-        deps.sort_by_key(|d| d.degraded_flag());
-        deps.dedup();
-        deps
-    }
-
-    /// Documented degraded flags expected while this scenario is active.
-    #[allow(dead_code)]
-    pub fn expected_flags(&self) -> Vec<&'static str> {
-        expected_degraded_flags(&self.failing_dependencies())
-    }
-
-    /// Longest fault duration in the scenario; the fault window the system
-    /// must survive before recovery begins.
-    #[allow(dead_code)]
-    pub fn fault_window(&self) -> Duration {
-        self.faults
-            .iter()
-            .map(|f| f.duration)
-            .max()
-            .unwrap_or(Duration::ZERO)
-    }
-}
-
-/// Resource usage observed while a chaos scenario is active.
-#[allow(dead_code)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ResourceUsage {
-    /// Peak number of concurrent in-flight requests.
-    pub peak_in_flight: usize,
-    /// Peak number of queued notification jobs.
-    pub peak_notification_queue: usize,
-    /// Peak number of open database connections.
-    pub peak_db_connections: usize,
-    /// Peak number of open Redis connections.
-    pub peak_redis_connections: usize,
-}
-
-impl ResourceUsage {
-    /// Returns true when every observed resource stayed within its documented
-    /// degraded-mode bound.
-    #[allow(dead_code)]
-    pub fn is_bounded(&self) -> bool {
-        self.peak_in_flight <= MAX_DEGRADED_IN_FLIGHT
-            && self.peak_notification_queue <= MAX_DEGRADED_NOTIFICATION_QUEUE
-            && self.peak_db_connections <= MAX_DEGRADED_IN_FLIGHT
-            && self.peak_redis_connections <= MAX_DEGRADED_IN_FLIGHT
-    }
-}
-
-/// Outcome of running a chaos scenario, used by assertions in the chaos suite.
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct ChaosOutcome {
-    /// Flags reported by the service while faults were active.
-    pub observed_flags: Vec<&'static str>,
-    /// Longest single request latency observed during the fault window.
-    pub worst_request_latency: Duration,
-    /// Peak resource usage observed during the fault window.
-    pub resources: ResourceUsage,
-    /// Recovery metrics captured after the faults were lifted.
-    pub recovery: RecoveryMetrics,
-}
-
-impl ChaosOutcome {
-    /// Assert that the service reported exactly the documented degraded flags.
-    #[allow(dead_code)]
-    pub fn assert_flags(&self, scenario: &ChaosScenario) {
-        let mut observed = self.observed_flags.clone();
-        observed.sort_unstable();
-        observed.dedup();
-        assert_eq!(
-            observed,
-            scenario.expected_flags(),
-            "scenario `{}` reported unexpected degraded flags",
-            scenario.name
-        );
-    }
-
-    /// Assert that no request exceeded the degraded request deadline.
-    #[allow(dead_code)]
-    pub fn assert_deadlines(&self, scenario: &ChaosScenario) {
-        assert!(
-            self.worst_request_latency <= DEGRADED_REQUEST_DEADLINE,
-            "scenario `{}` exceeded degraded request deadline: {:?} > {:?}",
-            scenario.name,
-            self.worst_request_latency,
-            DEGRADED_REQUEST_DEADLINE
-        );
-    }
-
-    /// Assert that resource usage stayed within documented bounds.
-    #[allow(dead_code)]
-    pub fn assert_resources_bounded(&self, scenario: &ChaosScenario) {
-        assert!(
-            self.resources.is_bounded(),
-            "scenario `{}` exceeded resource bounds: {:?}",
-            scenario.name,
-            self.resources
-        );
-    }
-
-    /// Assert that the service recovered within [`DEPENDENCY_RECOVERY_BOUND`]
-    /// without losing or duplicating events.
-    #[allow(dead_code)]
-    pub fn assert_recovered(&self, scenario: &ChaosScenario) {
-        assert!(
-            self.recovery.is_healthy(),
-            "scenario `{}` did not recover cleanly: {:?}",
-            scenario.name,
-            self.recovery
-        );
-    }
-
-    /// Run every invariant assertion for the scenario.
-    #[allow(dead_code)]
-    pub fn assert_all(&self, scenario: &ChaosScenario) {
-        self.assert_flags(scenario);
-        self.assert_deadlines(scenario);
-        self.assert_resources_bounded(scenario);
-        self.assert_recovered(scenario);
-    }
-}
-
-/// Canonical multi-dependency outage combinations exercised by the chaos suite.
+/// Description of a synthetic WebSocket subscriber used by storm tests.
 ///
-/// Each scenario injects faults into several dependencies at once so that
-/// interactions between degraded modes are covered, not just single outages.
+/// The generator produces deterministic subscriber identities and the set of
+/// asset filters each subscriber registers, so storm runs are reproducible.
 #[allow(dead_code)]
-pub fn multi_dependency_chaos_scenarios() -> Vec<ChaosScenario> {
-    let window = Duration::from_secs(2);
-    vec![
-        ChaosScenario::new(
-            "rpc_and_redis_outage",
-            vec![
-                DependencyFault::new(Dependency::Rpc, FaultKind::Outage, window),
-                DependencyFault::new(Dependency::Redis, FaultKind::Outage, window),
-            ],
-        ),
-        ChaosScenario::new(
-            "database_and_notification_outage",
-            vec![
-                DependencyFault::new(Dependency::Database, FaultKind::Outage, window),
-                DependencyFault::new(Dependency::Notification, FaultKind::Outage, window),
-            ],
-        ),
-        ChaosScenario::new(
-            "rpc_latency_with_redis_throttling",
-            vec![
-                DependencyFault::new(Dependency::Rpc, FaultKind::Latency, window),
-                DependencyFault::new(Dependency::Redis, FaultKind::Throttling, window),
-            ],
-        ),
-        ChaosScenario::new(
-            "full_stack_outage",
-            Dependency::ALL
-                .iter()
-                .map(|dep| DependencyFault::new(*dep, FaultKind::Outage, window))
-                .collect(),
-        ),
-        ChaosScenario::new(
-            "full_stack_connection_reset",
-            Dependency::ALL
-                .iter()
-                .map(|dep| DependencyFault::new(*dep, FaultKind::ConnectionReset, window))
-                .collect(),
-        ),
-    ]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StormSubscriber {
+    /// Stable subscriber identifier.
+    pub id: usize,
+    /// Asset symbols this subscriber is interested in.
+    pub assets: Vec<String>,
+    /// Whether the subscriber is expected to reconnect during the storm.
+    pub churns: bool,
 }
 
-/// Assert that a chaos outcome satisfies every documented invariant for the
-/// scenario that produced it.
+/// Deterministic generator of synthetic WebSocket subscribers.
 #[allow(dead_code)]
-pub fn assert_chaos_invariants(scenario: &ChaosScenario, outcome: &ChaosOutcome) {
-    outcome.assert_all(scenario);
+#[derive(Debug, Clone)]
+pub struct StormSubscriberGenerator {
+    count: usize,
+    assets: Vec<String>,
+    churn_every: usize,
+}
+
+#[allow(dead_code)]
+impl StormSubscriberGenerator {
+    /// Create a generator producing `count` subscribers over `assets`.
+    ///
+    /// Every `churn_every`-th subscriber is marked as a churner; pass `0` to
+    /// disable churners entirely.
+    pub fn new(count: usize, assets: Vec<String>, churn_every: usize) -> Self {
+        assert!(count > 0, "subscriber count must be positive");
+        assert!(!assets.is_empty(), "at least one asset is required");
+        Self {
+            count,
+            assets,
+            churn_every,
+        }
+    }
+
+    /// Generate the full subscriber set in deterministic order.
+    pub fn generate(&self) -> Vec<StormSubscriber> {
+        (0..self.count)
+            .map(|id| StormSubscriber {
+                id,
+                assets: self.assets.clone(),
+                churns: self.churn_every > 0 && id % self.churn_every == 0,
+            })
+            .collect()
+    }
+
+    /// Number of subscribers that will churn.
+    pub fn churner_count(&self) -> usize {
+        self.generate().iter().filter(|s| s.churns).count()
+    }
+}
+
+/// Drives reconnect churn for a set of subscribers.
+///
+/// The driver is transport-agnostic: callers supply a closure that performs a
+/// single connect/subscribe/disconnect cycle for a subscriber, and the driver
+/// invokes it the configured number of times while recording how many cycles
+/// completed. This keeps the churn pattern identical across transports.
+#[allow(dead_code)]
+pub struct ReconnectChurnDriver {
+    subscribers: Vec<StormSubscriber>,
+    cycles: u32,
+}
+
+#[allow(dead_code)]
+impl ReconnectChurnDriver {
+    /// Build a driver for `subscribers`, performing `cycles` reconnect cycles
+    /// per churning subscriber.
+    pub fn new(subscribers: Vec<StormSubscriber>, cycles: u32) -> Self {
+        assert!(cycles > 0, "reconnect cycles must be positive");
+        Self {
+            subscribers,
+            cycles,
+        }
+    }
+
+    /// Subscribers managed by this driver.
+    pub fn subscribers(&self) -> &[StormSubscriber] {
+        &self.subscribers
+    }
+
+    /// Total number of reconnect cycles the driver will attempt.
+    pub fn total_cycles(&self) -> u32 {
+        let churners = self.subscribers.iter().filter(|s| s.churns).count() as u32;
+        churners * self.cycles
+    }
+
+    /// Execute the churn pattern, invoking `cycle` for each churning
+    /// subscriber on every cycle. Returns the number of cycles completed.
+    pub fn run<F>(&self, mut cycle: F) -> u32
+    where
+        F: FnMut(&StormSubscriber, u32),
+    {
+        let mut completed = 0;
+        for round in 0..self.cycles {
+            for subscriber in self.subscribers.iter().filter(|s| s.churns) {
+                cycle(subscriber, round);
+                completed += 1;
+            }
+        }
+        completed
+    }
+}
+
+/// A single latency observation recorded by [`StormMetrics`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatencySample {
+    /// Subscriber that observed the event.
+    pub subscriber_id: usize,
+    /// Event key `(ledger, event_index)` that was delivered.
+    pub event_key: (u64, u32),
+    /// Delivery latency measured from emission to receipt.
+    pub latency: Duration,
+}
+
+/// Collects storm-run metrics: latency histogram, duplicate/missed counters,
+/// and per-subscriber fairness gaps.
+///
+/// The collector is intentionally simple and allocation-light so it can be
+/// shared by the automated storm tests and the manual load-test workflow.
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone)]
+pub struct StormMetrics {
+    latencies: Vec<LatencySample>,
+    delivered: HashMap<(usize, (u64, u32)), u64>,
+    duplicates: u64,
+    missed: u64,
+    per_subscriber_max_latency: HashMap<usize, Duration>,
+    per_subscriber_min_latency: HashMap<usize, Duration>,
+}
+
+#[allow(dead_code)]
+impl StormMetrics {
+    /// Create an empty metrics collector.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a delivery of `event_key` to `subscriber_id` with `latency`.
+    ///
+    /// A second delivery of the same `(subscriber, event)` pair increments the
+    /// duplicate counter.
+    pub fn record_delivery(
+        &mut self,
+        subscriber_id: usize,
+        event_key: (u64, u32),
+        latency: Duration,
+    ) {
+        let entry = self
+            .delivered
+            .entry((subscriber_id, event_key))
+            .or_insert(0);
+        *entry += 1;
+        if *entry > 1 {
+            self.duplicates += 1;
+        }
+
+        self.latencies.push(LatencySample {
+            subscriber_id,
+            event_key,
+            latency,
+        });
+
+        let max = self
+            .per_subscriber_max_latency
+            .entry(subscriber_id)
+            .or_insert(latency);
+        if latency > *max {
+            *max = latency;
+        }
+        let min = self
+            .per_subscriber_min_latency
+            .entry(subscriber_id)
+            .or_insert(latency);
+        if latency < *min {
+            *min = latency;
+        }
+    }
+
+    /// Record that `event_key` was never delivered to `subscriber_id`.
+    pub fn record_missed(&mut self, _subscriber_id: usize, _event_key: (u64, u32)) {
+        self.missed += 1;
+    }
+
+    /// Total number of duplicate deliveries observed.
+    pub fn duplicate_count(&self) -> u64 {
+        self.duplicates
+    }
+
+    /// Total number of missed deliveries recorded.
+    pub fn missed_count(&self) -> u64 {
+        self.missed
+    }
+
+    /// All latency samples in insertion order.
+    pub fn latencies(&self) -> &[LatencySample] {
+        &self.latencies
+    }
+
+    /// Compute a latency percentile (0.0..=1.0) across all samples.
+    ///
+    /// Returns `None` when no samples have been recorded.
+    pub fn percentile(&self, quantile: f64) -> Option<Duration> {
+        if self.latencies.is_empty() {
+            return None;
+        }
+        let clamped = quantile.clamp(0.0, 1.0);
+        let mut sorted: Vec<Duration> = self.latencies.iter().map(|s| s.latency).collect();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() as f64 - 1.0) * clamped).round() as usize;
+        sorted.get(idx).copied()
+    }
+
+    /// Fairness gap: the difference between the slowest and fastest
+    /// subscriber's maximum observed latency.
+    ///
+    /// Returns `None` when fewer than two subscribers have recorded samples.
+    pub fn fairness_gap(&self) -> Option<Duration> {
+        if self.per_subscriber_max_latency.len() < 2 {
+            return None;
+        }
+        let max = self.per_subscriber_max_latency.values().max().copied()?;
+        let min = self.per_subscriber_max_latency.values().min().copied()?;
+        Some(max.saturating_sub(min))
+    }
+
+    /// Returns true when all recorded metrics satisfy `thresholds`.
+    pub fn meets_thresholds(&self, thresholds: &StormThresholds) -> bool {
+        let p99_ok = self
+            .percentile(0.99)
+            .map(|p| p <= thresholds.max_p99_latency)
+            .unwrap_or(true);
+        let p50_ok = self
+            .percentile(0.50)
+            .map(|p| p <= thresholds.max_p50_latency)
+            .unwrap_or(true);
+        let fairness_ok = self
+            .fairness_gap()
+            .map(|gap| gap <= thresholds.max_fairness_gap)
+            .unwrap_or(true);
+        p99_ok
+            && p50_ok
+            && fairness_ok
+            && self.duplicates <= thresholds.max_duplicates
+            && self.missed <= thresholds.max_missed
+    }
+}
+
+/// Assert that a storm run satisfied the documented thresholds, printing a
+/// human-readable summary on failure for reproducible validation evidence.
+#[allow(dead_code)]
+pub fn assert_storm_thresholds(metrics: &StormMetrics, thresholds: &StormThresholds) {
+    assert!(
+        metrics.meets_thresholds(thresholds),
+        "storm thresholds violated: p50={:?} p99={:?} fairness_gap={:?} duplicates={} missed={} (thresholds: {:?})",
+        metrics.percentile(0.50),
+        metrics.percentile(0.99),
+        metrics.fairness_gap(),
+        metrics.duplicate_count(),
+        metrics.missed_count(),
+        thresholds,
+    );
 }

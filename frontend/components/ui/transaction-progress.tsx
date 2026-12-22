@@ -145,15 +145,30 @@ export const TransactionProgress = memo(function TransactionProgress({
     ? Math.round((order / (STEPS.length - 1)) * 100)
     : Math.round((order / (STEPS.length - 1)) * 100);
 
+  const statusLabel = status.charAt(0).toUpperCase() + status.slice(1);
+  const announcement = isFailed
+    ? `Transaction failed${errorMessage ? `: ${errorMessage}` : ""}`
+    : `Transaction status: ${statusLabel}`;
+
   return (
-    <div className={cn("rounded-2xl border border-white/10 bg-[#121212] p-5 space-y-5 w-full", className)}>
+    <div
+      role="region"
+      aria-label="Transaction progress"
+      aria-busy={status === "submitted" || status === "processing"}
+      className={cn("rounded-2xl border border-white/10 bg-[#121212] p-5 space-y-5 w-full", className)}
+    >
+      {/* Screen-reader status announcements */}
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {announcement}
+      </div>
+
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <div className={cn(
             "w-8 h-8 rounded-lg flex items-center justify-center transition-colors duration-300",
             isFailed ? "bg-red-500/15" : "bg-[#37B7C3]/15",
-          )}>
+          )} aria-hidden="true">
             <Send className={cn("w-4 h-4", isFailed ? "text-red-400" : "text-[#37B7C3]")} />
           </div>
           <div>
@@ -170,16 +185,23 @@ export const TransactionProgress = memo(function TransactionProgress({
           status === "submitted" && "bg-yellow-400/10 text-yellow-400",
           status === "failed" && "bg-red-400/10 text-red-400",
         )}>
-          {status === "confirmed" && <CheckCircle2 className="w-3 h-3" />}
-          {(status === "processing" || status === "submitted") && <Loader2 className="w-3 h-3 animate-spin" />}
-          {status === "failed" && <XCircle className="w-3 h-3" />}
-          {status.charAt(0).toUpperCase() + status.slice(1)}
+          {status === "confirmed" && <CheckCircle2 className="w-3 h-3" aria-hidden="true" />}
+          {(status === "processing" || status === "submitted") && <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />}
+          {status === "failed" && <XCircle className="w-3 h-3" aria-hidden="true" />}
+          {statusLabel}
         </span>
       </div>
 
       {/* Linear progress bar */}
       <div className="space-y-1">
-        <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+        <div
+          role="progressbar"
+          aria-label="Transaction progress"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={progressPct}
+          className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden"
+        >
           <div
             className={cn(
               "h-full rounded-full transition-[width] duration-700 ease-out",
@@ -188,7 +210,7 @@ export const TransactionProgress = memo(function TransactionProgress({
             style={{ width: `${progressPct}%` }}
           />
         </div>
-        <div className="flex justify-between text-[10px] text-zinc-600">
+        <div className="flex justify-between text-[10px] text-zinc-600" aria-hidden="true">
           <span>0%</span>
           <span className={cn(isFailed ? "text-red-400" : "text-[#37B7C3]")}>{progressPct}%</span>
           <span>100%</span>
@@ -196,7 +218,7 @@ export const TransactionProgress = memo(function TransactionProgress({
       </div>
 
       {/* Step indicators */}
-      <div className="flex items-center">
+      <div className="flex items-center" aria-hidden="true">
         {STEPS.map((step, idx) => (
           <div key={step.id} className="flex items-center flex-1 min-w-0">
             <StepIcon state={stepState(step, idx)} />
@@ -211,11 +233,16 @@ export const TransactionProgress = memo(function TransactionProgress({
       </div>
 
       {/* Step labels */}
-      <div className="flex justify-between">
+      <ol className="flex justify-between list-none p-0 m-0" aria-label="Transaction steps">
         {STEPS.map((step, idx) => {
           const state = stepState(step, idx);
           return (
-            <div key={step.id} className="flex flex-col items-center text-center" style={{ width: "33.33%" }}>
+            <li
+              key={step.id}
+              className="flex flex-col items-center text-center"
+              style={{ width: "33.33%" }}
+              aria-current={state === "active" ? "step" : undefined}
+            >
               <span className={cn(
                 "text-xs font-medium transition-colors duration-300",
                 state === "done" && "text-[#37B7C3]",
@@ -228,10 +255,10 @@ export const TransactionProgress = memo(function TransactionProgress({
               <span className="text-[10px] text-zinc-600 mt-0.5 leading-tight hidden sm:block">
                 {step.sublabel}
               </span>
-            </div>
+            </li>
           );
         })}
-      </div>
+      </ol>
 
       {/* TX hash */}
       {txHash && (
@@ -244,30 +271,38 @@ export const TransactionProgress = memo(function TransactionProgress({
       {/* Error message */}
       {isFailed && errorMessage && (
         <div className="space-y-3">
-          <div className="rounded-lg bg-red-500/10 border border-red-500/20 px-3 py-2">
+          <div
+            role="alert"
+            tabIndex={-1}
+            data-testid="transaction-error"
+            className="rounded-lg bg-red-500/10 border border-red-500/20 px-3 py-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+          >
             <p className="text-xs text-red-400">{errorMessage}</p>
           </div>
-          
+
           {/* Retry button */}
           {onRetry && (
             <Button
+              type="button"
               onClick={onRetry}
               disabled={isRetrying}
+              aria-busy={isRetrying}
               className={cn(
                 "w-full h-9 rounded-lg font-medium text-sm transition-all duration-200",
                 "bg-[#37B7C3] hover:bg-[#37B7C3]/90 text-[#001112]",
                 "disabled:opacity-50 disabled:cursor-not-allowed",
+                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#37B7C3] focus-visible:ring-offset-2 focus-visible:ring-offset-[#121212]",
                 "flex items-center justify-center gap-2"
               )}
             >
               {isRetrying ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                   <span>Retrying...</span>
                 </>
               ) : (
                 <>
-                  <RotateCcw className="w-4 h-4" />
+                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
                   <span>Retry Transaction</span>
                 </>
               )}

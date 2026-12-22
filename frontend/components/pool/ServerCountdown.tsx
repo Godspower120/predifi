@@ -1,14 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import {
   createCountdownTimer,
-  formatCountdown,
-  formatUtcDateTime,
   isPast,
-  remainingMs,
-  systemClock,
   type Clock,
 } from "@/lib/date";
 
@@ -36,6 +32,13 @@ export interface ServerCountdownProps {
   className?: string;
   /** Poll interval in ms for refreshing the display. Defaults to 1000. */
   pollInterval?: number;
+  /**
+   * Optional injectable clock. When provided, it is the single source of
+   * truth for "now" (tests can drive it deterministically without timers).
+   * When omitted, the clock is derived from `serverNow` and advanced locally
+   * by `pollInterval` between ticks.
+   */
+  clock?: Clock;
 }
 
 function formatRemaining(seconds: number): string {
@@ -56,30 +59,33 @@ export function ServerCountdown({
   ariaLabel = "Time until market close",
   className,
   pollInterval = 1_000,
+  clock,
 }: ServerCountdownProps) {
   const closeTimeMs = closeTime * 1000;
 
   // Clock derived from the server timestamp. We advance it locally between
   // ticks so the countdown keeps ticking without needing constant re-fetches,
-  // but the base is always anchored to serverNow.
+  // but the base is always anchored to serverNow. When an explicit clock is
+  // injected it is used directly and no local ticking is performed.
   const [nowMs, setNowMs] = useState(serverNow);
-  const timerRef = useRef<ReturnType<typeof createCountdownTimer> | null>(
-    null,
-  );
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const expiredRef = useRef(false);
 
-  // Recreate the timer whenever serverNow or closeTime changes.
-  const memoizedClock = useCallback<Clock>(() => nowMs, [nowMs]);
+  const effectiveNowMs = clock ? clock() : nowMs;
+  const memoizedClock = useCallback<Clock>(
+    () => (clock ? clock() : nowMs),
+    [clock, nowMs],
+  );
   const memoizedTimer = useMemo(
-    () =>
-      createCountdownTimer(closeTimeMs, memoizedClock),
+    () => createCountdownTimer(closeTimeMs, memoizedClock),
     [closeTimeMs, memoizedClock],
   );
-  timerRef.current = memoizedTimer;
 
-  // Start / restart the ticking interval.
+  // Start / restart the ticking interval (skipped when a clock is injected).
   useEffect(() => {
+    if (clock) {
+      return;
+    }
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
     }
@@ -91,7 +97,7 @@ export function ServerCountdown({
         clearInterval(intervalRef.current);
       }
     };
-  }, [pollInterval]);
+  }, [pollInterval, clock]);
 
   // Sync nowMs to serverNow when the server timestamp changes (e.g. refetch).
   useEffect(() => {
@@ -99,7 +105,7 @@ export function ServerCountdown({
   }, [serverNow]);
 
   // Detect expiry transition.
-  const expired = isPast(closeTimeMs, nowMs);
+  const expired = isPast(closeTimeMs, effectiveNowMs);
   useEffect(() => {
     if (expired && !expiredRef.current) {
       expiredRef.current = true;
@@ -110,8 +116,8 @@ export function ServerCountdown({
     }
   }, [expired, onExpire]);
 
-  const remaining = timerRef.current.remaining();
-  const formatted = timerRef.current.formatted();
+  const remaining = memoizedTimer.remaining();
+  const formatted = memoizedTimer.formatted();
   const hasExpired = remaining === null || remaining <= 0;
 
   const closeDate = new Date(closeTimeMs);
